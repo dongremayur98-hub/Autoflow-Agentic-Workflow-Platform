@@ -166,3 +166,14 @@ Built so far: everything in the layout above, including upgrade phase 3 (securit
 0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history ✅ · 3 FastAPI ✅ · 4 MCP tools ✅ · 5 retries and recovery ✅ · 6 tests and logging (superseded by roadmap phases 3 to 6) · upgrade phase 2 (execution reliability) ✅ · upgrade phase 3 (security and approvals) ✅
 
 Upgrade roadmap (reliability, security, approvals, backend, observability, portfolio): `docs/superpowers/specs/2026-12-17-reliability-upgrade-roadmap.md`. Upgrade phase 2 (execution reliability) is done; its plan is `docs/superpowers/plans/2026-12-17-upgrade-phase-2-execution-reliability.md`. Upgrade phase 3 (security and approvals) is done; its plan is `docs/superpowers/plans/2026-12-17-upgrade-phase-3-security-and-approvals.md` and `tests/test_phase3_acceptance.py` proves each acceptance line. Not done in phase 3 (listed as non-goals): notes server on its own DB role, `tool_name_prefix`, separation of duties. Next: roadmap phases 4 to 6 (backend and database, observability, production readiness).
+
+## Known limits carried into phase 4 and later
+Status at the end of phase 3: branch `phase-3-security` (HEAD `3a481a3`), 397 tests passing, `uv run pyright` 0 errors. Not yet merged or pushed. Manual check still to do by hand: no key gives 401 on the API; the CLI approval prompt shows the reason for each call.
+- **Fail-open default:** `list_workflows(owner_actor_id=None)` returns every workflow; the callers (CLI history, `SEES_ALL` roles) rely on it.
+- **Time:** `approvals.expires_at` is a naive timestamp; make it `timestamptz`. An approval nobody tries to decide never leaves `pending` (no expiry sweep).
+- **Output shaping:** non-text blocks (images, resources) from untrusted tools skip the byte cap and the fence.
+- **Timeouts:** `policy.resolve` has no timeout, and `check_call` runs outside the tool timeout.
+- **Policy parser gaps:** a tool whose pin mismatches skips the unknown-argument check until re-pinned; `"sha256": null`, `"schemes": []` and `timeout_s: Infinity` are still accepted. A policy change between pause and resume makes `approvals.request` raise `ValueError` ("different payload").
+- **NULs:** the ledger strips NULs from stored results but not from the first-run `ToolMessage`. A pending approval whose payload had a NUL, created before the hash change, raises "different payload" on re-request (dev databases only).
+- **Auth:** every unauthenticated request writes an `auth_failed` audit row; there is no rate limiting.
+- **DB role:** the app role can `TRUNCATE` and `DROP TRIGGER` on `audit_events`; role separation is phase 6.
