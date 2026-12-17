@@ -39,12 +39,24 @@ class ToolPolicy:
     sha256: str | None = None
 
 
+def flag(where: str, raw: dict, key: str) -> bool:
+    value = raw.get(key, False)
+    # Only a real bool: "false" or 0 would otherwise switch a safety flag the wrong way.
+    if not isinstance(value, bool):
+        raise PolicyError(f"{where}: {key} must be true or false")
+    return value
+
+
 def parse_arg_rule(tool: str, arg: str, raw: object) -> ArgRule:
+    where = f"{tool}.{arg}"
     if not isinstance(raw, dict):
-        raise PolicyError(f"{tool}.{arg}: rule must be an object")
+        raise PolicyError(f"{where}: rule must be an object")
     if unknown := set(raw) - ARG_KEYS:
-        raise PolicyError(f"{tool}.{arg}: unknown key {sorted(unknown)[0]!r}")
-    return ArgRule(schemes=tuple(raw.get("schemes", ())), block_private=bool(raw.get("block_private", False)))
+        raise PolicyError(f"{where}: unknown key {sorted(unknown)[0]!r}")
+    schemes = raw.get("schemes", [])
+    if not isinstance(schemes, list) or not all(isinstance(s, str) and s == s.lower() for s in schemes):
+        raise PolicyError(f"{where}: schemes must be a list of lowercase strings")
+    return ArgRule(schemes=tuple(schemes), block_private=flag(where, raw, "block_private"))
 
 
 def parse_tool_policy(name: str, raw: object) -> ToolPolicy:
@@ -55,9 +67,27 @@ def parse_tool_policy(name: str, raw: object) -> ToolPolicy:
     klass = raw.get("class")
     if klass not in CLASSES:
         raise PolicyError(f"{name}: unknown class {klass!r}")
-    extra = {k: v for k, v in raw.items() if k in ("timeout_s", "max_output_bytes", "untrusted", "egress", "sha256")}
-    args = {arg: parse_arg_rule(name, arg, rule) for arg, rule in raw.get("args", {}).items()}
-    return ToolPolicy(klass=cast(Literal["read", "write", "destructive"], klass), args=args, **extra)
+    timeout = raw.get("timeout_s")
+    if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0):
+        raise PolicyError(f"{name}: timeout_s must be a positive number")
+    cap = raw.get("max_output_bytes", TOOL_MAX_OUTPUT_BYTES)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        raise PolicyError(f"{name}: max_output_bytes must be a positive integer")
+    pin = raw.get("sha256")
+    if pin is not None and not (isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin)):
+        raise PolicyError(f"{name}: sha256 must be 64 lowercase hex characters")
+    args = raw.get("args", {})
+    if not isinstance(args, dict):
+        raise PolicyError(f"{name}: args must be an object")
+    return ToolPolicy(
+        klass=cast(Literal["read", "write", "destructive"], klass),
+        timeout_s=timeout,
+        max_output_bytes=cap,
+        untrusted=flag(name, raw, "untrusted"),
+        egress=flag(name, raw, "egress"),
+        args={arg: parse_arg_rule(name, arg, rule) for arg, rule in args.items()},
+        sha256=pin,
+    )
 
 
 def parse_server_policy(raw: object) -> dict[str, ToolPolicy]:

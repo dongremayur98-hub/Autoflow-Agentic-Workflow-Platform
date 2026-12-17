@@ -40,6 +40,7 @@ def unanswered_calls(state: WorkflowState, message: AIMessage) -> list[tuple[int
 
 WRITE_REASON = "writes or changes data"
 EGRESS_REASON = "can send data out, and untrusted content is already in this workflow"
+ALWAYS_ASK_REASON = "this server is configured to always ask"
 
 
 def approval_reasons(message: AIMessage, tainted: bool) -> list[tuple[ToolCall, str]]:
@@ -50,7 +51,7 @@ def approval_reasons(message: AIMessage, tainted: bool) -> list[tuple[ToolCall, 
         if tool is None:
             continue
         if not is_read_only(tool):
-            found.append((call, WRITE_REASON))
+            found.append((call, ALWAYS_ASK_REASON if (tool.metadata or {}).get("always_ask") else WRITE_REASON))
         elif tainted and is_egress(tool):
             found.append((call, EGRESS_REASON))
         # Calls run in order, so an untrusted result only taints the calls after it.
@@ -61,7 +62,7 @@ def approval_reasons(message: AIMessage, tainted: bool) -> list[tuple[ToolCall, 
 def batch_payload(message: AIMessage, reasons: list[tuple[ToolCall, str]]) -> dict:
     # The message id is hashed too, so approving one batch never covers a later batch with the same calls.
     calls = [{"name": c["name"], "args": c["args"]} for c, _ in reasons]
-    return ledger.strip_nul({"message_id": message.id, "calls": calls})
+    return {"message_id": message.id, "calls": calls}
 
 
 async def wait_for_decision(row: Approval, question: dict) -> Approval:
@@ -134,7 +135,7 @@ async def plan_node(state: WorkflowState) -> dict:
 
 async def approve_plan_node(state: WorkflowState, config: RunnableConfig) -> dict:
     # The node re-runs from the top on resume; request() is idempotent for a round, so it may come before interrupt().
-    payload = ledger.strip_nul({"request": state.request, "plan": state.plan})
+    payload = {"request": state.request, "plan": state.plan}
     row = await approvals.request(thread_id(config), approvals.PLAN, state.approval_round, payload)
     row = await wait_for_decision(row, {"kind": "plan", "request": state.request, "plan": state.plan})
     done = {"approval_round": state.approval_round + 1}
@@ -244,7 +245,9 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
     for index, call in pending:
         tool = find_tool(call["name"])
         if tool is None:
-            await audit.record("tool_refused", workflow_id=workflow_id, reason="unknown tool", tool=call["name"])
+            await audit.record(
+                "tool_refused", workflow_id=workflow_id, reason="unknown tool", tool=audit.safe_label(call["name"])
+            )
             done.append(ToolMessage(f"Unknown tool: {call['name']}", tool_call_id=call["id"] or "", status="error"))
             continue
         if reason := await check_call(tool, call["args"]):

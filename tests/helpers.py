@@ -23,7 +23,8 @@ async def answer_pending(
     else:
         decision = "revise"
     workflow_id = config.get("configurable", {})["thread_id"]
-    feedback = "" if decision == "approve" else answer
+    # Same as the CLI: only free text is feedback, so a plain "no" carries none.
+    feedback = "" if answer.lower() in ("yes", "y", "no", "n") else answer
     await approvals.decide(pending["approval_id"], workflow_id, decision, pending["payload_hash"], actor, feedback)
     # The resume value only wakes the node: it reads the decision from the approvals row.
     return await graph.ainvoke(Command(resume="decided"), config, durability="sync")

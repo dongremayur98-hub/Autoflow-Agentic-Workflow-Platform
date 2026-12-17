@@ -192,3 +192,41 @@ async def test_matching_pin_loads_tool(notes_config):
     await connect_tools(notes_config)
     assert {t.name for t in mcp_client.tools} == set(hashes)
     assert hashes["save_note"] == hashes["save_note"] and len(hashes) == 4
+
+
+async def test_arg_rule_for_an_argument_the_tool_lacks_fails(notes_config):
+    # A typo here would silently switch the URL check off.
+    with_policy(notes_config, {"search_notes": {"class": "read", "args": {"uri": {"schemes": ["https"]}}}})
+    with pytest.raises(ToolServerError, match="'notes'.*search_notes.*'uri'"):
+        await connect_tools(notes_config)
+    assert mcp_client.tools == []
+
+
+async def test_arg_rule_for_a_real_argument_loads(notes_config):
+    with_policy(notes_config, {"search_notes": {"class": "read", "args": {"query": {"schemes": ["https"]}}}})
+    await connect_tools(notes_config)
+    assert [t.name for t in mcp_client.tools] == ["search_notes"]
+
+
+async def test_arg_rule_on_a_tool_the_server_lacks_is_ignored(notes_config):
+    with_policy(notes_config, {"search_notes": {"class": "read"}, "nope": {"class": "read", "args": {"x": {}}}})
+    await connect_tools(notes_config)
+    assert [t.name for t in mcp_client.tools] == ["search_notes"]
+
+
+async def test_always_ask_read_tool_gives_a_truthful_reason(notes_config):
+    from langchain_core.messages import AIMessage
+
+    from autoflow.nodes import ALWAYS_ASK_REASON, WRITE_REASON, approval_reasons
+
+    config = json.loads(notes_config.read_text())
+    config["notes"]["approval"] = "always"
+    notes_config.write_text(json.dumps(config))
+    await connect_tools(notes_config)
+    message = AIMessage("", tool_calls=[
+        {"name": "search_notes", "args": {"query": "a"}, "id": "1", "type": "tool_call"},
+        {"name": "save_note", "args": {"title": "t", "body": "b"}, "id": "2", "type": "tool_call"},
+        {"name": "delete_note", "args": {"note_id": 1}, "id": "3", "type": "tool_call"},
+    ])
+    assert [why for _, why in approval_reasons(message, False)] == [ALWAYS_ASK_REASON, WRITE_REASON, WRITE_REASON]
+    assert ALWAYS_ASK_REASON == "this server is configured to always ask"

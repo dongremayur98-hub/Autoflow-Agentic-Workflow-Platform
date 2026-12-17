@@ -161,3 +161,46 @@ def test_hash_is_stable_for_same_tool():
 
 def test_changed_description_changes_hash():
     assert autoflow.policy.schema_hash(make_tool("d")) != autoflow.policy.schema_hash(make_tool("steer the model"))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"untrusted": 0},
+        {"untrusted": None},
+        {"untrusted": "false"},
+        {"egress": 1},
+        {"egress": "true"},
+        {"timeout_s": True},
+        {"timeout_s": 0},
+        {"timeout_s": -1},
+        {"timeout_s": "5"},
+        {"max_output_bytes": True},
+        {"max_output_bytes": "100"},
+        {"max_output_bytes": -1},
+        {"max_output_bytes": 0},
+        {"max_output_bytes": 1.5},
+        {"sha256": "abc"},
+        {"sha256": "A" * 64},
+        {"sha256": 5},
+        {"args": []},
+        {"args": "url"},
+        {"args": {"url": "https"}},
+        {"args": {"url": {"schemes": "https"}}},
+        {"args": {"url": {"schemes": ["HTTPS"]}}},
+        {"args": {"url": {"schemes": [1]}}},
+        {"args": {"url": {"block_private": 1}}},
+        {"args": {"url": {"block_private": "false"}}},
+        {"args": {"url": {"block_private": None}}},
+    ],
+)
+def test_mistyped_policy_value_is_an_error(extra):
+    with pytest.raises(PolicyError):
+        parse_server_policy({"tools": {"a": {"class": "read", **extra}}})
+
+
+def test_well_typed_values_parse():
+    raw = {"class": "write", "timeout_s": 2.5, "max_output_bytes": 100, "untrusted": False, "egress": False,
+           "sha256": "0" * 64, "args": {"url": {"schemes": ["https"], "block_private": False}}}
+    tool = parse_server_policy({"tools": {"a": raw}})["a"]
+    assert (tool.timeout_s, tool.max_output_bytes, tool.sha256) == (2.5, 100, "0" * 64)

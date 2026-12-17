@@ -106,3 +106,27 @@ async def test_is_approved_matches_hash_only():
     assert await approvals.is_approved("w1", batch.payload_hash)
     assert not await approvals.is_approved("w1", "wrong")
     assert not await approvals.is_approved("w2", batch.payload_hash)
+
+
+def nul_batch(text: str):
+    from langchain_core.messages import AIMessage
+
+    from autoflow.nodes import WRITE_REASON, batch_payload
+
+    call = {"name": "save", "args": {"text": text}, "id": "1", "type": "tool_call"}
+    message = AIMessage("", id="m1", tool_calls=[call])
+    return batch_payload(message, [(message.tool_calls[0], WRITE_REASON)])
+
+
+async def test_batches_that_differ_only_by_a_nul_hash_differently():
+    assert approvals.hash_payload(nul_batch("a\x00b")) != approvals.hash_payload(nul_batch("ab"))
+
+
+async def test_request_stores_the_payload_without_nul_but_hashes_it_with_nul():
+    payload = nul_batch("a\x00b")
+    row = await approvals.request("w1", approvals.TOOL_BATCH, 0, payload)
+    assert row.payload_hash == approvals.hash_payload(payload)
+    assert row.payload["calls"][0]["args"] == {"text": "ab"}
+    # A NUL-only edit is a different payload for the same round.
+    with pytest.raises(ValueError):
+        await approvals.request("w1", approvals.TOOL_BATCH, 0, nul_batch("ab"))

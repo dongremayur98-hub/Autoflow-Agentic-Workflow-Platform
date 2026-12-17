@@ -94,10 +94,16 @@ async def connect_tools(path: Path = CONFIG_PATH, enforce_pins: bool = True) -> 
                 loaded.append(tool)
             for tool in loaded:
                 policy = policies[name][tool.name]
+                schema = tool.args_schema if isinstance(tool.args_schema, dict) else {}
+                # A rule on a misspelt argument (uri for url) would silently switch its check off.
+                if unknown := sorted(set(policy.args) - set(schema.get("properties", {}))):
+                    raise ToolServerError(name, f"policy for '{tool.name}' names unknown argument '{unknown[0]}'")
                 metadata = tool.metadata or {}
                 # The class is our decision; an annotation can only make it stricter.
-                read = policy.klass == "read" and not metadata.get("destructiveHint") and name not in always_ask
-                tool.metadata = {**metadata, "policy": policy, "readOnlyHint": read}
+                read = policy.klass == "read" and not metadata.get("destructiveHint")
+                tool.metadata = {**metadata, "policy": policy, "readOnlyHint": read and name not in always_ask}
+                if read and name in always_ask:
+                    tool.metadata["always_ask"] = True
                 hide_idempotency_key(tool)
             for tool in loaded:
                 if any(t.name == tool.name for t in tools):

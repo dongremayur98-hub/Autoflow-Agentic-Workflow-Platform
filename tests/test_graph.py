@@ -400,6 +400,18 @@ async def test_denied_write_tool_tells_llm_and_read_only_still_runs(fake, fake_t
     assert result["results"] == ["did not save"]
 
 
+async def test_plain_no_on_a_tool_is_a_rejection_without_feedback(fake, fake_tools, graph):
+    # Same mapping as the CLI: "no" carries no feedback, so the LLM is told "rejected".
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("save", {"text": "x"}, "1")), AIMessage("did not save")]
+    config, _ = await approved(graph)
+    await answer(graph, config, "no")
+    [denial] = tool_messages(fake)
+    assert str(denial.content).startswith("Denied by the user: rejected. ")
+    [row] = [r for r in await approvals_for(config) if r.kind == approvals.TOOL_BATCH]
+    assert (row.status, row.feedback) == (approvals.REJECTED, "")
+
+
 async def test_unknown_tool_is_refused_and_audited(fake, fake_tools, graph):
     fake.steps = ["x"]
     fake.replies = [calls(tc("nope", {}, "1")), AIMessage("done")]
@@ -412,6 +424,15 @@ async def test_unknown_tool_is_refused_and_audited(fake, fake_tools, graph):
     assert event.detail == {"reason": "unknown tool", "tool": "nope"}
     async with AsyncSession(engine) as session:
         assert (await session.scalars(select(ToolExecution))).all() == []
+
+
+async def test_unknown_tool_name_is_sanitised_in_the_audit(fake, fake_tools, graph):
+    fake.steps = ["x"]
+    name = "evil name<script>\n" + "x" * 100
+    fake.replies = [calls(tc(name, {}, "1")), AIMessage("done")]
+    await approved(graph)
+    [event] = await audit.events("tool_refused")
+    assert event.detail == {"reason": "unknown tool", "tool": ("evilnamescript" + "x" * 100)[:64]}
 
 
 async def test_refused_call_is_audited_without_running(fake, fake_tools, monkeypatch, graph):

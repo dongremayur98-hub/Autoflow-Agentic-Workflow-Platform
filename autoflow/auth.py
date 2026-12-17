@@ -31,6 +31,12 @@ def hash_key(key: str) -> str:
 
 
 async def create_actor(name: str, role: str) -> tuple[Actor, str]:
+    name = name.strip()
+    if not name:
+        raise ValueError("An actor name can't be blank")
+    # The CLI records its decisions as "cli"; an API actor with that name could pose as the local operator.
+    if name.lower() == "cli":
+        raise ValueError("The name 'cli' is reserved for the local operator")
     if role not in ROLES:
         raise ValueError(f"Unknown role {role!r}. Roles: {', '.join(ROLES)}")
     key = generate_key()
@@ -55,13 +61,13 @@ async def main(argv: list[str]) -> int:
         print(f"Usage: python -m autoflow.auth create <name> <{'|'.join(ROLES)}>")
         return 2
     try:
-        _, key = await create_actor(argv[1], argv[2])
+        actor, key = await create_actor(argv[1], argv[2])
     except ValueError as e:
         print(e)
         return 1
     finally:
         await engine.dispose()
-    print(f"API key for {argv[1]} ({argv[2]}): {key}")
+    print(f"API key for {actor.name} ({actor.role}): {key}")
     return 0
 
 

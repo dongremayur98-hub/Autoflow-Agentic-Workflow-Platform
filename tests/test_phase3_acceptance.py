@@ -277,27 +277,39 @@ def decision(client, wid: str, pending: dict, **override):
     return client.post(f"/workflows/{wid}/approvals/{pending['approval_id']}", json=body)
 
 
-async def test_wrong_hash_replay_and_expired_are_409(client, fake, monkeypatch):
-    # Wrong hash: refused, nothing decided, nothing ran.
+async def test_wrong_hash_is_409_and_runs_nothing(client, fake):
     wid, pending = await new_workflow(client)
     assert (await decision(client, wid, pending, payload_hash="0" * 64)).status_code == 409
     assert fake.step_prompts == []
     row = await approvals.get(pending["approval_id"])
     assert row is not None and row.status == approvals.PENDING
-    # Replay: the first decision stands; the second is refused by the status check (no approval_refused row) and runs nothing.
+    [event] = await audit.events("approval_refused", workflow_id=wid)
+    assert event.detail == {"approval_id": pending["approval_id"], "reason": "stale"}
+    assert await audit.events("approval_decided") == []
+
+
+async def test_replayed_decision_is_409_audited_and_runs_nothing(client, fake):
+    wid, pending = await new_workflow(client)
     assert (await decision(client, wid, pending)).status_code == 200
+    assert len(fake.step_prompts) == 2
+    # The first decision stands; the replay is refused before deciding anything, and recorded.
     assert (await decision(client, wid, pending)).status_code == 409
     assert len(fake.step_prompts) == 2
-    # Expired: refused too.
-    monkeypatch.setattr("autoflow.approvals.APPROVAL_TTL_SECONDS", -1)
-    wid2, pending2 = await new_workflow(client)
-    assert (await decision(client, wid2, pending2)).status_code == 409
-    expired = await approvals.get(pending2["approval_id"])
-    assert expired is not None and expired.status == approvals.EXPIRED
-    assert len(fake.step_prompts) == 2
-    reasons = [(e.workflow_id, e.detail["reason"]) for e in await audit.events("approval_refused")]
-    assert reasons == [(wid, "stale"), (wid2, "expired")]
+    [event] = await audit.events("approval_refused", workflow_id=wid)
+    assert (event.actor, event.detail) == ("admin", {"approval_id": pending["approval_id"], "reason": "replayed"})
     assert [e.workflow_id for e in await audit.events("approval_decided")] == [wid]
+
+
+async def test_expired_approval_is_409_and_runs_nothing(client, fake, monkeypatch):
+    monkeypatch.setattr("autoflow.approvals.APPROVAL_TTL_SECONDS", -1)
+    wid, pending = await new_workflow(client)
+    assert (await decision(client, wid, pending)).status_code == 409
+    expired = await approvals.get(pending["approval_id"])
+    assert expired is not None and expired.status == approvals.EXPIRED
+    assert fake.step_prompts == []
+    [event] = await audit.events("approval_refused", workflow_id=wid)
+    assert event.detail == {"approval_id": pending["approval_id"], "reason": "expired"}
+    assert await audit.events("approval_decided") == []
 
 
 # 9. No key is 401; a requester cannot approve (403); both are audited.

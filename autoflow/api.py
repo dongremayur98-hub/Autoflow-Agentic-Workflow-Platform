@@ -201,19 +201,28 @@ async def decide_approval(workflow_id: str, approval_id: str, body: Decision, ac
     # Checked before claiming, so a refused request never holds the workflow.
     if body.decision == "revise" and row and row.workflow_id == workflow_id and row.kind == approvals.TOOL_BATCH:
         raise HTTPException(422, "A tool approval can be approved or rejected, not revised")
-    workflow = await claim(workflow_id, ("awaiting approval",))
+
+    async def refuse(reason: str) -> None:
+        label = audit.safe_label(approval_id)
+        await audit.record("approval_refused", workflow_id=workflow_id, actor=actor.name, approval_id=label, reason=reason)
+
+    try:
+        workflow = await claim(workflow_id, ("awaiting approval",))
+    except HTTPException as e:
+        if e.status_code == 409:
+            # Read again: a concurrent decider may have settled the row since it was read above.
+            now = await approvals.get(approval_id)
+            replayed = now is not None and now.workflow_id == workflow_id and now.status != approvals.PENDING
+            await refuse("replayed" if replayed else "not_awaiting_approval")
+        raise
     try:
         if (workflow.pending or {}).get("approval_id") != approval_id:
-            await audit.record(
-                "approval_refused", workflow_id=workflow_id, actor=actor.name, approval_id=approval_id, reason="stale_approval_id"
-            )
+            await refuse("stale_approval_id")
             raise HTTPException(409, "That approval is out of date")
         try:
             await approvals.decide(approval_id, workflow_id, body.decision, body.payload_hash, actor.name, body.feedback)
         except approvals.ApprovalConflict as e:
-            await audit.record(
-                "approval_refused", workflow_id=workflow_id, actor=actor.name, approval_id=approval_id, reason=e.reason
-            )
+            await refuse(e.reason)
             raise HTTPException(409, CONFLICTS[e.reason]) from None
         except approvals.ApprovalNotFound:
             raise HTTPException(404, "Approval not found") from None

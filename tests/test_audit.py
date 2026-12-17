@@ -42,3 +42,17 @@ async def test_detail_with_nul_is_stored():
     await audit.record("login", note="a\x00b")
     [row] = await audit.events()
     assert row.detail == {"note": "ab"}
+
+
+@pytest.mark.parametrize(
+    "value, label",
+    [
+        ("save_note", "save_note"),
+        ("a.b-c_1", "a.b-c_1"),
+        ("rm -rf /; <script>\n", "rm-rfscript"),
+        ("x" * 100, "x" * 64),
+        ("", ""),
+    ],
+)
+async def test_safe_label_keeps_only_plain_characters(value, label):
+    assert audit.safe_label(value) == label

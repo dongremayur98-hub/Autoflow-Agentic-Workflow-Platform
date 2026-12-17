@@ -236,8 +236,28 @@ async def test_replayed_decision_is_409(client, wid, fake):
     assert (await decide(client, wid, pending=pending)).status_code == 200
     replay = await decide(client, wid, pending=pending)
     assert replay.status_code == 409
+    assert replay.json() == {"detail": "Workflow is completed, not awaiting approval"}
     assert len(fake.step_prompts) == 2
     assert len(await audit.events("approval_decided", workflow_id=wid)) == 1
+    [event] = await audit.events("approval_refused", workflow_id=wid)
+    assert event.actor == "admin" and event.detail == {"approval_id": pending["approval_id"], "reason": "replayed"}
+
+
+async def test_decision_on_a_workflow_with_nothing_pending_is_audited(client, fake):
+    fake.steps = []
+    wid = (await create(client))["id"]
+    r = await decide(client, wid, pending={"approval_id": "abc", "payload_hash": "0" * 64})
+    assert r.status_code == 409 and r.json() == {"detail": "Workflow is failed, not awaiting approval"}
+    [event] = await audit.events("approval_refused", workflow_id=wid)
+    assert event.detail == {"approval_id": "abc", "reason": "not_awaiting_approval"}
+
+
+async def test_refused_approval_id_is_sanitised_in_the_audit(client, wid, fake):
+    pending = await pending_of(client, wid)
+    r = await decide(client, wid, pending=pending | {"approval_id": "id%20with%3Cjunk%3E" + "z" * 100})
+    assert r.status_code == 409
+    [event] = await audit.events("approval_refused", workflow_id=wid)
+    assert event.detail == {"approval_id": ("idwithjunk" + "z" * 100)[:64], "reason": "stale_approval_id"}
 
 
 async def test_stale_approval_id_after_revise_is_409(client, wid, fake):

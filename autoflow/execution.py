@@ -77,12 +77,16 @@ async def execute_call(tool: BaseTool, call: ToolCall, key: str, safe: bool) -> 
     if tool.name in mcp_client.idempotent:
         call = {**call, "args": {**call["args"], "idempotency_key": key}}
     status, message = await run_attempts(tool, call, safe)
+    policy = policy_of(tool)
     # Outside the try/except above: a ledger failure after a successful call must propagate, not become a tool error.
     if status == ledger.SUCCEEDED:
-        message = message.model_copy(update={"content": shape_output(tool.name, message.content, policy_of(tool))})
+        message = message.model_copy(update={"content": shape_output(tool.name, message.content, policy)})
         await ledger.finish(key, status, result=message.content)
     else:
-        await ledger.finish(key, status, error=text_of(message.content).removeprefix("Tool failed: "))
+        # Error text can carry server-supplied content (fetch puts a whole robots.txt in it), so it is shaped too.
+        error = str(shape_output(tool.name, text_of(message.content).removeprefix("Tool failed: "), policy))
+        message = error_message(call, error)
+        await ledger.finish(key, status, error=error)
     return CallResult(status, message)
 
 

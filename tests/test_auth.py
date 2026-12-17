@@ -53,3 +53,20 @@ async def test_cli_create_prints_key_once(capsys):
 
 async def test_cli_usage_error(capsys):
     assert await auth.main(["create", "ann"]) == 2
+
+
+@pytest.mark.parametrize("name", ["", "   ", "\t\n"])
+async def test_blank_name_is_rejected(name):
+    with pytest.raises(ValueError, match="blank"):
+        await auth.create_actor(name, "admin")
+
+
+@pytest.mark.parametrize("name", ["cli", " cli ", "CLI"])
+async def test_cli_name_is_reserved(name):
+    with pytest.raises(ValueError, match="reserved"):
+        await auth.create_actor(name, "admin")
+
+
+async def test_name_is_stored_stripped():
+    actor, _ = await auth.create_actor("  ann ", "admin")
+    assert actor.name == "ann"

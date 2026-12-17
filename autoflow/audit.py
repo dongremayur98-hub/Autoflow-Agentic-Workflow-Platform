@@ -1,8 +1,15 @@
+import re
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from autoflow import ledger
 from autoflow.db import AuditEvent, engine
+
+
+def safe_label(value: object) -> str:
+    # For names a caller or the model chose (a tool name, a URL path id): no markup, no newlines, bounded size.
+    return re.sub(r"[^A-Za-z0-9_.-]", "", str(value))[:64]
 
 
 async def record(kind: str, *, workflow_id: str | None = None, actor: str | None = None, **detail) -> None:

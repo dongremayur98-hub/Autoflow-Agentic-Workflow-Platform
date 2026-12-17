@@ -11,6 +11,7 @@ from autoflow import approvals, audit
 from autoflow.db import SchemaOutOfDate, add_workflow, close_db, init_db, list_workflows
 from autoflow.graph import config_for, graph, run_graph, workflow_status
 from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
+from autoflow.nodes import reconcile_answer
 from autoflow.state import WorkflowState
 
 
@@ -47,7 +48,8 @@ def show_pending(pending: dict) -> str:
     if pending["kind"] == "tool":
         print("\nThe workflow wants to run:")
         for call in pending["tool_calls"]:
-            print(f"  {call['name']}({json.dumps(call['args'])})")
+            why = f"  — {call['why']}" if call.get("why") else ""
+            print(f"  {call['name']}({json.dumps(call['args'])}){why}")
         return "\nAllow? (yes / or say why not)\n> "
     print("\nProposed plan:")
     for i, step in enumerate(pending["plan"], 1):
@@ -113,6 +115,11 @@ async def drive(workflow_id: str, request: str | None = None):
                 answer = ""
                 while not answer:
                     answer = (await ask(show_pending(pending))).strip()
+                parsed = reconcile_answer(answer)
+                # Only the decision word: the rest of a `done` answer is free text and may hold anything.
+                await audit.record(
+                    "reconcile_decided", workflow_id=workflow_id, actor="cli", decision=parsed[0] if parsed else "invalid"
+                )
                 await run_graph(graph, Command(resume=answer), config)
             else:
                 outcome = await decide_pending(workflow_id, pending)

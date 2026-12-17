@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from autoflow.config import APPROVAL_TTL_SECONDS
 from autoflow.db import Approval, engine
+from autoflow.ledger import strip_nul
 
 PLAN = "plan"
 TOOL_BATCH = "tool_batch"
@@ -42,6 +43,7 @@ def approval_id(workflow_id: str, kind: str, round: int) -> str:
 
 async def request(workflow_id: str, kind: str, round: int, payload: dict) -> Approval:
     approval = approval_id(workflow_id, kind, round)
+    # Hashed before stripping NULs, so an edit that only inserts a NUL is still a different payload.
     payload_hash = hash_payload(payload)
     insert_row = (
         insert(Approval)
@@ -49,7 +51,7 @@ async def request(workflow_id: str, kind: str, round: int, payload: dict) -> App
             id=approval,
             workflow_id=workflow_id,
             kind=kind,
-            payload=payload,
+            payload=strip_nul(payload),
             payload_hash=payload_hash,
             status=PENDING,
             expires_at=func.now() + timedelta(seconds=APPROVAL_TTL_SECONDS),
