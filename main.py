@@ -4,12 +4,13 @@ import sys
 import threading
 from uuid import uuid4
 
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 from psycopg import OperationalError
 
 from autoflow import approvals, audit
 from autoflow.db import SchemaOutOfDate, add_workflow, close_db, init_db, list_workflows
-from autoflow.graph import config_for, graph, run_graph, workflow_status
+from autoflow.graph import build_graph, config_for, run_graph, workflow_status
 from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
 from autoflow.nodes import reconcile_answer
 from autoflow.state import WorkflowState
@@ -98,7 +99,7 @@ async def decide_pending(workflow_id: str, pending: dict) -> str:
     return "resume"
 
 
-async def drive(workflow_id: str, request: str | None = None):
+async def drive(graph: CompiledStateGraph, workflow_id: str, request: str | None = None):
     config = config_for(workflow_id)
     try:
         if request is not None:
@@ -150,15 +151,15 @@ async def drive(workflow_id: str, request: str | None = None):
         print(f"\nWorkflow {status}.")
 
 
-async def new():
+async def new(graph: CompiledStateGraph):
     request = (await ask("What should the workflow do?\n> ")).strip()
     workflow_id = uuid4().hex
     await add_workflow(workflow_id, request)
     print(f"Workflow {workflow_id}")
-    await drive(workflow_id, request)
+    await drive(graph, workflow_id, request)
 
 
-async def history():
+async def history(graph: CompiledStateGraph):
     workflows = await list_workflows()
     if not workflows:
         print("No workflows yet.")
@@ -167,24 +168,24 @@ async def history():
         print(f"{w.id}  {w.created_at:%Y-%m-%d %H:%M}  {status:<20}  {w.request[:60]}")
 
 
-async def open_workflow(workflow_id: str):
+async def open_workflow(graph: CompiledStateGraph, workflow_id: str):
     if workflow_status(await graph.aget_state(config_for(workflow_id))) == "not found":
         print("No workflow with that id.")
         return
-    await drive(workflow_id)
+    await drive(graph, workflow_id)
 
 
 async def run(args: list[str]) -> int:
     try:
-        await init_db(graph)
+        graph = build_graph(await init_db())
         if not args:
             await connect_tools()
-            await new()
+            await new(graph)
         elif args[0] == "history":
-            await history()
+            await history(graph)
         elif args[0] == "open" and len(args) == 2:
             await connect_tools()
-            await open_workflow(args[1])
+            await open_workflow(graph, args[1])
         else:
             print("Usage: uv run python main.py [history | open <id>]")
             return 2

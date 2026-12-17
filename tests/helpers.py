@@ -3,12 +3,17 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from autoflow import approvals
-from autoflow.graph import graph as app_graph
+
+# Set by the `app_graph` fixture in conftest.
+app_graph: CompiledStateGraph | None = None
 
 
 async def answer_pending(
-    config: RunnableConfig, text: str, actor: str = "test", graph: CompiledStateGraph = app_graph
+    config: RunnableConfig, text: str, actor: str = "test", graph: CompiledStateGraph | None = None
 ) -> dict:
+    graph = graph or app_graph
+    if graph is None:
+        raise AssertionError("no graph: use the app_graph fixture or pass graph=")
     snapshot = await graph.aget_state(config)
     if not snapshot.interrupts:
         raise AssertionError("nothing is waiting for an answer")

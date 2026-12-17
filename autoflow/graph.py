@@ -1,4 +1,5 @@
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, RetryPolicy, StateSnapshot
@@ -37,7 +38,8 @@ builder.add_edge("approve_tools", "tools")
 builder.add_conditional_edges("tools", route_after_tools, ["execute", "reconcile", END])
 builder.add_edge("reconcile", "tools")
 
-graph = builder.compile()
+def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
+    return builder.compile(checkpointer=checkpointer)
 
 
 def config_for(workflow_id: str) -> RunnableConfig:

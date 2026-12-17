@@ -18,7 +18,7 @@ import autoflow.mcp_client  # noqa: E402
 import autoflow.nodes  # noqa: E402
 from autoflow import ledger  # noqa: E402
 from autoflow.db import close_db, engine, init_db  # noqa: E402
-from autoflow.graph import graph  # noqa: E402
+from autoflow.graph import build_graph  # noqa: E402
 from autoflow.state import Plan  # noqa: E402
 
 
@@ -102,9 +102,17 @@ def anyio_backend():
 @pytest.fixture(scope="session")
 async def database(anyio_backend):
     await asyncio.to_thread(command.upgrade, Config(ROOT / "alembic.ini"), "head")
-    await init_db(graph)
-    yield
+    yield await init_db()
     await close_db()
+
+
+@pytest.fixture(scope="session")
+def app_graph(database):
+    import tests.helpers
+
+    built = build_graph(database)
+    tests.helpers.app_graph = built
+    return built
 
 
 async def empty_ledger():

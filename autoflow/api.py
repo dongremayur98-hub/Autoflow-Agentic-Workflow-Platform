@@ -4,14 +4,15 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, StringConstraints
 
 from autoflow import approvals, audit
 from autoflow.auth import Actor, find_actor
 from autoflow.db import add_workflow, close_db, get_workflow, init_db, list_workflows
-from autoflow.graph import config_for, graph, run_graph, workflow_status
+from autoflow.graph import build_graph, config_for, run_graph, workflow_status
 from autoflow.mcp_client import close_tools, connect_tools
 from autoflow.nodes import reconcile_answer
 from autoflow.state import WorkflowState
@@ -62,7 +63,7 @@ class WorkflowSummary(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await init_db(graph)
+    app.state.graph = build_graph(await init_db())
     await connect_tools()
     yield
     await close_tools()
@@ -70,6 +71,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Autoflow", lifespan=lifespan)
+
+
+def get_graph(request: Request) -> CompiledStateGraph:
+    return request.app.state.graph
+
+
+Graph = Annotated[CompiledStateGraph, Depends(get_graph)]
 
 # Ids executing in this process; the lock makes "check status, then mark running" one step.
 running: set[str] = set()
@@ -113,7 +121,7 @@ def status_of(workflow_id: str, snapshot: StateSnapshot) -> str:
     return "running" if workflow_id in running else workflow_status(snapshot)
 
 
-async def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOut:
+async def workflow_out(graph: CompiledStateGraph, workflow_id: str, error: str | None = None) -> WorkflowOut:
     snapshot = await graph.aget_state(config_for(workflow_id))
     return WorkflowOut(
         id=workflow_id,
@@ -134,10 +142,10 @@ async def approval_settled(workflow: WorkflowOut) -> bool:
 
 
 async def claim(
-    workflow_id: str, wanted: tuple[str, ...], interrupt_id: str | None = None, settled_approval: bool = False
+    graph: CompiledStateGraph, workflow_id: str, wanted: tuple[str, ...], interrupt_id: str | None = None, settled_approval: bool = False
 ) -> WorkflowOut:
     async with running_lock:
-        workflow = await workflow_out(workflow_id)
+        workflow = await workflow_out(graph, workflow_id)
         if workflow.status == "not found":
             raise HTTPException(404, "Workflow not found")
         # A decided or expired approval whose resume never happened can only be finished by resuming.
@@ -151,7 +159,7 @@ async def claim(
         return workflow
 
 
-async def run(workflow_id: str, payload: WorkflowState | Command | None) -> WorkflowOut:
+async def run(graph: CompiledStateGraph, workflow_id: str, payload: WorkflowState | Command | None) -> WorkflowOut:
     running.add(workflow_id)
     error = None
     try:
@@ -160,18 +168,18 @@ async def run(workflow_id: str, payload: WorkflowState | Command | None) -> Work
         error = str(e)
     finally:
         running.discard(workflow_id)
-    return await workflow_out(workflow_id, error)
+    return await workflow_out(graph, workflow_id, error)
 
 
 @app.post("/workflows", status_code=201)
-async def create_workflow(body: NewWorkflow, actor: CurrentActor) -> WorkflowOut:
+async def create_workflow(body: NewWorkflow, actor: CurrentActor, graph: Graph) -> WorkflowOut:
     workflow_id = uuid4().hex
     await add_workflow(workflow_id, body.request, owner_actor_id=actor.id)
-    return await run(workflow_id, WorkflowState(request=body.request))
+    return await run(graph, workflow_id, WorkflowState(request=body.request))
 
 
 @app.get("/workflows")
-async def get_workflows(actor: CurrentActor) -> list[WorkflowSummary]:
+async def get_workflows(actor: CurrentActor, graph: Graph) -> list[WorkflowSummary]:
     owner = None if actor.role in SEES_ALL else actor.id
     return [
         WorkflowSummary(
@@ -185,16 +193,16 @@ async def get_workflows(actor: CurrentActor) -> list[WorkflowSummary]:
 
 
 @app.get("/workflows/{workflow_id}")
-async def read_workflow(workflow_id: str, actor: CurrentActor) -> WorkflowOut:
+async def read_workflow(workflow_id: str, actor: CurrentActor, graph: Graph) -> WorkflowOut:
     await ensure_visible(actor, workflow_id)
-    workflow = await workflow_out(workflow_id)
+    workflow = await workflow_out(graph, workflow_id)
     if workflow.status == "not found":
         raise HTTPException(404, "Workflow not found")
     return workflow
 
 
 @app.post("/workflows/{workflow_id}/approvals/{approval_id}")
-async def decide_approval(workflow_id: str, approval_id: str, body: Decision, actor: CurrentActor) -> WorkflowOut:
+async def decide_approval(workflow_id: str, approval_id: str, body: Decision, actor: CurrentActor, graph: Graph) -> WorkflowOut:
     await require_role(actor, *SEES_ALL, workflow_id=workflow_id)
     await ensure_visible(actor, workflow_id)
     row = await approvals.get(approval_id)
@@ -207,7 +215,7 @@ async def decide_approval(workflow_id: str, approval_id: str, body: Decision, ac
         await audit.record("approval_refused", workflow_id=workflow_id, actor=actor.name, approval_id=label, reason=reason)
 
     try:
-        workflow = await claim(workflow_id, ("awaiting approval",))
+        workflow = await claim(graph, workflow_id, ("awaiting approval",))
     except HTTPException as e:
         if e.status_code == 409:
             # Read again: a concurrent decider may have settled the row since it was read above.
@@ -232,14 +240,14 @@ async def decide_approval(workflow_id: str, approval_id: str, body: Decision, ac
     except BaseException:
         running.discard(workflow_id)
         raise
-    return await run(workflow_id, Command(resume="decided"))
+    return await run(graph, workflow_id, Command(resume="decided"))
 
 
 @app.post("/workflows/{workflow_id}/reconcile")
-async def reconcile_workflow(workflow_id: str, body: ReconcileAnswer, actor: CurrentActor) -> WorkflowOut:
+async def reconcile_workflow(workflow_id: str, body: ReconcileAnswer, actor: CurrentActor, graph: Graph) -> WorkflowOut:
     await require_role(actor, *SEES_ALL, workflow_id=workflow_id)
     await ensure_visible(actor, workflow_id)
-    await claim(workflow_id, ("needs reconciliation",), body.interrupt_id)
+    await claim(graph, workflow_id, ("needs reconciliation",), body.interrupt_id)
     parsed = reconcile_answer(body.answer)
     try:
         # Only the decision word: the rest of a `done` answer is free text and may hold anything.
@@ -249,13 +257,13 @@ async def reconcile_workflow(workflow_id: str, body: ReconcileAnswer, actor: Cur
     except BaseException:
         running.discard(workflow_id)
         raise
-    return await run(workflow_id, Command(resume=body.answer))
+    return await run(graph, workflow_id, Command(resume=body.answer))
 
 
 @app.post("/workflows/{workflow_id}/resume")
-async def resume_workflow(workflow_id: str, actor: CurrentActor) -> WorkflowOut:
+async def resume_workflow(workflow_id: str, actor: CurrentActor, graph: Graph) -> WorkflowOut:
     await ensure_visible(actor, workflow_id)
-    workflow = await claim(workflow_id, ("stopped",), settled_approval=True)
+    workflow = await claim(graph, workflow_id, ("stopped",), settled_approval=True)
     # The approval node reads its decision from the row; the resume value only wakes it.
     payload = Command(resume="decided") if workflow.status == "awaiting approval" else None
-    return await run(workflow_id, payload)
+    return await run(graph, workflow_id, payload)

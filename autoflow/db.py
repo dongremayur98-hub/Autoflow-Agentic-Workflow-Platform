@@ -7,7 +7,6 @@ import psycopg
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from langgraph.graph.state import CompiledStateGraph
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -71,7 +70,7 @@ async def check_schema() -> None:
         raise fix
 
 
-async def init_db(graph: CompiledStateGraph) -> None:
+async def init_db() -> AsyncPostgresSaver:
     # One plain attempt first: a pool would retry in the background and flood the terminal with warnings.
     await (await psycopg.AsyncConnection.connect(DATABASE_URL, connect_timeout=5)).close()
     if pool.closed:
@@ -79,8 +78,8 @@ async def init_db(graph: CompiledStateGraph) -> None:
     # AsyncPostgresSaver binds to the running event loop, so it's created here rather than at import.
     checkpointer = AsyncPostgresSaver(pool)
     await checkpointer.setup()
-    graph.checkpointer = checkpointer
     await check_schema()
+    return checkpointer
 
 
 async def close_db() -> None:

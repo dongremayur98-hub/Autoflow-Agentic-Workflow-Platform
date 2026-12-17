@@ -3,6 +3,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
@@ -11,7 +12,7 @@ import autoflow.db
 from autoflow.config import DATABASE_URL, DB_POOL_SIZE
 from autoflow.db import add_workflow, engine, init_db, list_workflows, pool, session
 from autoflow.models import Actor
-from autoflow.graph import builder, graph, workflow_status
+from autoflow.graph import build_graph, builder, workflow_status
 from autoflow.state import WorkflowState
 from tests.helpers import answer_pending
 
@@ -28,8 +29,15 @@ async def test_tests_use_test_database():
     assert DATABASE_URL.endswith("/autoflow_test")
 
 
+async def test_build_graph_uses_the_given_checkpointer():
+    saver = InMemorySaver()
+    assert build_graph(saver).checkpointer is saver
+    assert build_graph().checkpointer is None
+    assert build_graph(saver) is not build_graph(saver)
+
+
 async def test_init_db_twice_is_safe():
-    await init_db(graph)
+    assert isinstance(await init_db(), AsyncPostgresSaver)
 
 
 async def test_list_workflows_newest_first():
@@ -46,9 +54,9 @@ async def test_list_workflows_respects_limit():
     assert len(await list_workflows(limit=2)) == 2
 
 
-async def test_paused_workflow_survives_restart(fake):
+async def test_paused_workflow_survives_restart(fake, app_graph):
     config: RunnableConfig = {"configurable": {"thread_id": uuid4().hex}}
-    await graph.ainvoke(WorkflowState(request="do x"), config)
+    await app_graph.ainvoke(WorkflowState(request="do x"), config)
     restarted = builder.compile(checkpointer=AsyncPostgresSaver(pool))
     assert workflow_status(await restarted.aget_state(config)) == "awaiting approval"
     result = await answer_pending(config, "yes", graph=restarted)
@@ -58,7 +66,7 @@ async def test_paused_workflow_survives_restart(fake):
 async def test_init_db_fails_fast_when_postgres_unreachable(monkeypatch):
     monkeypatch.setattr(autoflow.db, "DATABASE_URL", "postgresql://localhost:1/autoflow_test")
     with pytest.raises(psycopg.OperationalError):
-        await init_db(graph)
+        await init_db()
 
 
 async def test_check_schema_names_the_fix_when_behind(monkeypatch):

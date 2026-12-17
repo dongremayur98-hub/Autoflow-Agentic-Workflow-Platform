@@ -24,14 +24,16 @@ def bearer(key: str) -> dict:
 
 # ASGITransport skips the lifespan and runs the app in the test's event loop; the `database` fixture opens the pool.
 @pytest.fixture
-async def client(actor_keys):
+async def client(actor_keys, app_graph):
+    app.state.graph = app_graph
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test", headers=bearer(actor_keys["admin"])) as c:
         yield c
 
 
 @pytest.fixture
-async def anonymous(database):
+async def anonymous(app_graph):
+    app.state.graph = app_graph
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c
 
