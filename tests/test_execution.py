@@ -86,6 +86,22 @@ async def test_transient_read_is_retried_then_succeeds(ledger_tools):
     assert (await row_for("k1")).attempt == 1
 
 
+async def test_retry_delays_grow(ledger_tools, monkeypatch):
+    real_sleep, delays = asyncio.sleep, []
+
+    async def record(seconds):
+        delays.append(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(execution, "BACKOFF_BASE", 1.0)
+    monkeypatch.setattr(execution.asyncio, "sleep", record)
+    ledger_tools.fail_first = 2
+    await run("flaky_lookup", {"q": "a"}, "k1", True)
+    assert len(delays) == 2
+    assert 1.0 <= delays[0] <= 1.5
+    assert 2.0 <= delays[1] <= 3.0
+
+
 async def test_transient_read_that_never_recovers_is_failed_transient(ledger_tools):
     ledger_tools.fail_first = 99
     _, result = await run("flaky_lookup", {"q": "a"}, "k1", True)
