@@ -20,7 +20,7 @@ An AI platform that takes a business request, plans it, gets human approval, and
 
 ## Layout (target)
 ```
-autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
+autoflow/  __init__.py config.py policy.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
@@ -98,7 +98,7 @@ Built so far: everything in the layout above.
 - `autoflow/tools.py`: `is_read_only(tool)` reads `tool.metadata["readOnlyHint"]`; `find_tool(name)`. Always read `mcp_client.tools` at call time, so tests can swap it.
 - `mcp` is pinned to 1.x (`>=1.24,<2`) because `langchain-mcp-adapters` 0.3.2 requires it, so the notes server uses `FastMCP` and camelCase `ToolAnnotations(readOnlyHint=...)`. The fetch server runs in its own `uvx` env on mcp 2.x; the protocol is compatible.
 - The notes server's tools: `search_notes`, `read_note` (read-only), `save_note`, `delete_note` (`destructiveHint`). `save_note` takes an optional `idempotency_key` (hidden from the LLM): a key already used returns the earlier `{"id"}` and saves nothing (`INSERT ... ON CONFLICT DO NOTHING`, race-safe); no key (or an empty or blank one) always inserts. Notes live in the `notes` table, which the server creates on start; `create_tables()` also adds the `idempotency_key` column and unique index to an existing table, because the server is standalone and doesn't use Alembic.
-- **Threat model:** read-only tools run without asking. So a prompt-injected web page could get the model to `search_notes` and then `fetch` a URL carrying the results, and a third-party server can falsely mark a write tool read-only (MCP annotations are untrusted hints). Mitigation: set `"approval": "always"` on a server in `mcp_servers.json` to ignore its annotations and ask before every call. The default is `"annotations"`, and `fetch` deliberately keeps it for the demo.
+- **Threat model:** read-only tools run without asking. So a prompt-injected web page could get the model to `search_notes` and then `fetch` a URL carrying the results, and a third-party server can falsely mark a write tool read-only (MCP annotations are untrusted hints). Mitigation: the per-server `policy` in `mcp_servers.json` (`autoflow/policy.py`). It is default deny: a server without `policy` fails to start, and a tool the policy doesn't list is never loaded, so the model can't see it. Each tool has a `class` (`read`, `write`, `destructive`) that overrides the server's `readOnlyHint`; annotations may only make things stricter (`destructiveHint` forces not-read-only). Other keys: `timeout_s`, `max_output_bytes` (default `TOOL_MAX_OUTPUT_BYTES`, 50000), `untrusted`, `egress`, `args` (`schemes`, `block_private`), `sha256`; an unknown key or class is an error. `tools.policy_of/is_untrusted/is_egress` read it from `tool.metadata["policy"]`. `"approval": "always"` still ignores annotations and asks before every call. `fetch` is pinned (`mcp-server-fetch==2026.12.11`) and marked `untrusted` and `egress`.
 
 ## Testing
 - Tests swap the model with the `fake` fixture from `tests/conftest.py`; they never call a real LLM.
