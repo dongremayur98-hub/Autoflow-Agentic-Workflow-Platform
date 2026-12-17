@@ -9,9 +9,9 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, StringConstraints
 
-from autoflow import approvals, audit
+from autoflow import approvals, audit, workflows
 from autoflow.auth import Actor, find_actor
-from autoflow.db import add_workflow, close_db, get_workflow, init_db, list_workflows
+from autoflow.db import close_db, init_db
 from autoflow.graph import build_graph, config_for, run_graph, workflow_status
 from autoflow.mcp_client import close_tools, connect_tools
 from autoflow.nodes import reconcile_answer
@@ -111,7 +111,7 @@ async def require_role(actor: Actor, *roles: str, workflow_id: str | None = None
 async def ensure_visible(actor: Actor, workflow_id: str) -> None:
     if actor.role in SEES_ALL:
         return
-    row = await get_workflow(workflow_id)
+    row = await workflows.get(workflow_id)
     # 404, not 403: a requester can't tell someone else's workflow from one that doesn't exist.
     if row is None or row.owner_actor_id != actor.id:
         raise HTTPException(404, "Workflow not found")
@@ -174,7 +174,7 @@ async def run(graph: CompiledStateGraph, workflow_id: str, payload: WorkflowStat
 @app.post("/workflows", status_code=201)
 async def create_workflow(body: NewWorkflow, actor: CurrentActor, graph: Graph) -> WorkflowOut:
     workflow_id = uuid4().hex
-    await add_workflow(workflow_id, body.request, owner_actor_id=actor.id)
+    await workflows.create(workflow_id, body.request, owner_actor_id=actor.id)
     return await run(graph, workflow_id, WorkflowState(request=body.request))
 
 
@@ -188,7 +188,7 @@ async def get_workflows(actor: CurrentActor, graph: Graph) -> list[WorkflowSumma
             status=status_of(w.id, await graph.aget_state(config_for(w.id))),
             created_at=w.created_at,
         )
-        for w in await list_workflows(owner_actor_id=owner)
+        for w in await workflows.list_workflows(owner_actor_id=owner)
     ]
 
 

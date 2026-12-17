@@ -7,7 +7,8 @@ from sqlalchemy import text
 
 from autoflow import approvals, audit
 from autoflow.api import app
-from autoflow.db import engine, list_workflows
+from autoflow import workflows
+from autoflow.db import engine
 
 pytestmark = pytest.mark.anyio
 
@@ -78,7 +79,7 @@ async def test_create_returns_plan_awaiting_approval(client, fake):
 
 async def test_create_rejects_blank_request(client, fake):
     assert (await client.post("/workflows", json={"request": "   "})).status_code == 422
-    assert await list_workflows() == []
+    assert await workflows.list_workflows() == []
 
 
 async def test_planner_failure_is_reported_not_500(client, fake):
@@ -106,7 +107,7 @@ async def test_no_key_is_401_and_audited(anonymous, actor_keys, fake):
     for r in [await anonymous.get("/workflows"), await anonymous.post("/workflows", json={"request": "do x"})]:
         assert r.status_code == 401
         assert r.json() == {"detail": "Invalid or missing API key"}
-    assert await list_workflows() == []
+    assert await workflows.list_workflows() == []
     events = await audit.events("auth_failed")
     assert [e.detail for e in events] == [{"reason": "missing header"}] * 2
 

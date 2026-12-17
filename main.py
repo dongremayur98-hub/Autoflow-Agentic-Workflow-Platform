@@ -8,8 +8,8 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 from psycopg import OperationalError
 
-from autoflow import approvals, audit
-from autoflow.db import SchemaOutOfDate, add_workflow, close_db, init_db, list_workflows
+from autoflow import approvals, audit, workflows
+from autoflow.db import SchemaOutOfDate, close_db, init_db
 from autoflow.graph import build_graph, config_for, run_graph, workflow_status
 from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
 from autoflow.nodes import reconcile_answer
@@ -154,16 +154,16 @@ async def drive(graph: CompiledStateGraph, workflow_id: str, request: str | None
 async def new(graph: CompiledStateGraph):
     request = (await ask("What should the workflow do?\n> ")).strip()
     workflow_id = uuid4().hex
-    await add_workflow(workflow_id, request)
+    await workflows.create(workflow_id, request)
     print(f"Workflow {workflow_id}")
     await drive(graph, workflow_id, request)
 
 
 async def history(graph: CompiledStateGraph):
-    workflows = await list_workflows()
-    if not workflows:
+    rows = await workflows.list_workflows()
+    if not rows:
         print("No workflows yet.")
-    for w in workflows:
+    for w in rows:
         status = workflow_status(await graph.aget_state(config_for(w.id)))
         print(f"{w.id}  {w.created_at:%Y-%m-%d %H:%M}  {status:<20}  {w.request[:60]}")
 

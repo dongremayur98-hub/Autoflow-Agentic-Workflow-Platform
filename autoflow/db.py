@@ -10,12 +10,11 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from autoflow.config import DATABASE_URL, DB_POOL_SIZE
-from autoflow.models import Workflow
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -85,22 +84,3 @@ async def init_db() -> AsyncPostgresSaver:
 async def close_db() -> None:
     await pool.close()
     await engine.dispose()
-
-
-async def add_workflow(workflow_id: str, request: str, owner_actor_id: int | None = None) -> None:
-    async with session() as s:
-        s.add(Workflow(id=workflow_id, request=request, owner_actor_id=owner_actor_id))
-
-
-async def get_workflow(workflow_id: str) -> Workflow | None:
-    async with session() as s:
-        return await s.get(Workflow, workflow_id)
-
-
-async def list_workflows(limit: int = 20, owner_actor_id: int | None = None) -> list[Workflow]:
-    query = select(Workflow).order_by(Workflow.created_at.desc()).limit(limit)
-    if owner_actor_id is not None:
-        query = query.where(Workflow.owner_actor_id == owner_actor_id)
-    async with session() as s:
-        result = await s.scalars(query)
-        return list(result)
