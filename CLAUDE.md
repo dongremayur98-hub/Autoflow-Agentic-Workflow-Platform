@@ -43,6 +43,7 @@ Built so far: everything in the layout above.
 - `autoflow/db.py` owns Postgres: the async SQLAlchemy `engine` and `workflows` table (id = thread_id, request, created_at) and a psycopg `AsyncConnectionPool` created with `open=False`.
 - `await init_db(graph)` opens the pool, creates tables, and attaches `AsyncPostgresSaver(pool)` as `graph.checkpointer` (the saver binds to the running event loop, so it can't be created at import). Only entry points call it; `await close_db()` closes the pool and engine. It tries one plain connection first, so a stopped Postgres fails fast with no pool retry spam.
 - Workflow status is never stored. `workflow_status(await graph.aget_state(config))` in `graph.py` derives it: not found / awaiting approval / stopped / rejected / completed.
+- Recovery (phase 5): `stopped` means unfinished work and no pending approval. That covers retries that ran out, a Ctrl-C and a crashed process. `await graph.ainvoke(None, config)` resumes it from the last checkpoint. Finished steps aren't redone, and `tools_node` skips tool calls that already have an answer. `drive()` in `main.py` does this for `open <id>`.
 - `config_for(workflow_id)` in `graph.py` builds the `thread_id` config; both entry points use it.
 
 ## API (phase 3)
@@ -74,7 +75,7 @@ Built so far: everything in the layout above.
 
 ## Commands
 - Install a dependency: `uv add <pkg>`
-- Run the CLI: `uv run python main.py` (new workflow) · `main.py history` · `main.py open <id>`
+- Run the CLI: `uv run python main.py` (new workflow) · `main.py history` · `main.py open <id>` (also resumes a `stopped` workflow)
 - Run the API: `uv run uvicorn autoflow.api:app --reload`, then open http://127.0.0.1:8000/docs
 - MCP servers start automatically with `new`, `open` and the API; the fetch server needs `uvx` (ships with uv) and network on first run.
 - Tests: `uv run pytest`

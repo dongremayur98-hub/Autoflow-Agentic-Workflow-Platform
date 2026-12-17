@@ -61,6 +61,9 @@ async def drive(workflow_id: str, request: str | None = None):
     try:
         if request is not None:
             await graph.ainvoke(WorkflowState(request=request), config)
+        elif workflow_status(await graph.aget_state(config)) == "stopped":
+            print("Resuming...")
+            await graph.ainvoke(None, config)
         snapshot = await graph.aget_state(config)
         while snapshot.interrupts:
             prompt = show_pending(snapshot.interrupts[0].value)
@@ -83,6 +86,8 @@ async def drive(workflow_id: str, request: str | None = None):
     elif status == "completed":
         for step, output in zip(snapshot.values["plan"], snapshot.values["results"]):
             print(f"\n## {step}\n{output}")
+    elif status == "stopped":
+        print(f"\nWorkflow stopped. Resume with: uv run python main.py open {workflow_id}")
     else:
         print(f"\nWorkflow {status}.")
 

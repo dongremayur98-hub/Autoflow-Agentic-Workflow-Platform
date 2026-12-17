@@ -35,13 +35,14 @@ class FakeLLM:
         self.bound: list[str] = []
         self.bound_calls = 0
         self.messages_seen: list[list] = []
-        self.failures: list[BaseException] = []
+        self.failures: list[BaseException | None] = []  # None = let that call succeed
         self.attempts = 0
 
     def fail_next(self):
         self.attempts += 1
-        if self.failures:
-            raise self.failures.pop(0)
+        error = self.failures.pop(0) if self.failures else None
+        if error is not None:
+            raise error
 
     def with_structured_output(self, schema, **kwargs):
         return FakePlanner(self)

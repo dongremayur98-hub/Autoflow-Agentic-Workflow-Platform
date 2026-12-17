@@ -65,6 +65,43 @@ async def test_llm_error_mid_execution_reports_without_traceback(fake, monkeypat
     assert "Workflow stopped." in out
 
 
+async def test_stopped_workflow_prints_the_resume_command(fake, monkeypatch, capsys):
+    fake.fail_on_step = RuntimeError
+    answers(monkeypatch, "yes")
+    workflow_id = uuid4().hex
+    await main.drive(workflow_id, request="do x")
+    assert f"uv run python main.py open {workflow_id}" in capsys.readouterr().out
+
+
+async def test_open_stopped_workflow_resumes_and_prints_results(fake, monkeypatch, capsys):
+    fake.fail_on_step = RuntimeError
+    answers(monkeypatch, "yes")
+    workflow_id = uuid4().hex
+    await main.drive(workflow_id, request="do x")
+    capsys.readouterr()
+    fake.fail_on_step = None
+    await main.open_workflow(workflow_id)
+    out = capsys.readouterr().out
+    assert "## research the market\nresult 1" in out
+    assert "## write the memo\nresult 2" in out
+
+
+async def test_open_completed_workflow_does_not_run_the_graph(fake, monkeypatch, capsys):
+    answers(monkeypatch, "yes")
+    workflow_id = uuid4().hex
+    await main.drive(workflow_id, request="do x")
+    runs = []
+    original = main.graph.ainvoke
+
+    async def spy(*args, **kwargs):
+        runs.append(args)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(main.graph, "ainvoke", spy)
+    await main.open_workflow(workflow_id)
+    assert runs == []
+
+
 async def test_approve_prints_results(fake, monkeypatch, capsys):
     answers(monkeypatch, "yes")
     await main.drive(uuid4().hex, request="do x")

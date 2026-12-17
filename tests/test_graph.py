@@ -159,6 +159,41 @@ async def test_exhausted_retries_leave_the_workflow_stopped(fake, graph):
     assert fake.attempts == 4  # 1 planner call + 3 failed execute attempts
 
 
+async def test_resume_continues_from_the_failed_step(fake, graph):
+    config, _ = await start(graph, "do x")
+    fake.fail_on_step = RuntimeError
+    with pytest.raises(RuntimeError):
+        await graph.ainvoke(Command(resume="yes"), config)
+    fake.fail_on_step = None
+    await graph.ainvoke(None, config)
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "completed"
+    assert len(snapshot.values["results"]) == 2
+
+
+async def test_resume_does_not_redo_finished_steps(fake, graph):
+    config, _ = await start(graph, "do x")
+    fake.failures = [None, RuntimeError("down")]  # step 1 works, step 2 fails
+    with pytest.raises(RuntimeError):
+        await graph.ainvoke(Command(resume="yes"), config)
+    await graph.ainvoke(None, config)
+    snapshot = await graph.aget_state(config)
+    assert snapshot.values["results"] == ["result 1", "result 2"]
+    assert len(fake.step_prompts) == 2
+
+
+async def test_resume_does_not_rerun_a_tool_that_already_ran(fake, fake_tools, graph):
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("save", {"text": "x"}, "1")), AIMessage("saved it")]
+    config, _ = await approved(graph)
+    fake.failures = [RuntimeError("down")]  # the LLM call right after the tool ran
+    with pytest.raises(RuntimeError):
+        await graph.ainvoke(Command(resume="yes"), config)
+    await graph.ainvoke(None, config)
+    assert fake_tools == [("save", {"text": "x"})]
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
 def tc(name: str, args: dict, id: str) -> dict:
     return {"name": name, "args": args, "id": id, "type": "tool_call"}
 
