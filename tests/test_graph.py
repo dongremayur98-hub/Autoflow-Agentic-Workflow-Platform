@@ -1,17 +1,18 @@
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
+from langgraph.types import Command, StateSnapshot
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from autoflow import execution, ledger
 from autoflow.db import ToolExecution, engine
 from autoflow.graph import builder, config_for, workflow_status
-from autoflow.nodes import is_transient
+from autoflow.nodes import MAX_PLAN_STEPS, MAX_TOOL_ROUNDS, is_permanent, is_transient
+from autoflow.prompts import MALFORMED_PROMPT
 from autoflow.state import WorkflowState
 
 pytestmark = pytest.mark.anyio
@@ -62,12 +63,29 @@ async def test_revise_replans_with_feedback(fake, graph):
     assert "add a review step" not in fake.plan_prompts[0]
 
 
-async def test_empty_plan_approved_ends(fake, graph):
+async def test_empty_plan_fails_before_asking_for_approval(fake, graph):
     fake.steps = []
-    config, _ = await start(graph, "do x")
-    result = await graph.ainvoke(Command(resume="y"), config)
-    assert result["results"] == []
+    config, result = await start(graph, "do x")
+    snapshot = await graph.aget_state(config)
     assert "__interrupt__" not in result
+    assert workflow_status(snapshot) == "failed"
+    assert "empty" in snapshot.values["error"]
+    assert fake.step_prompts == []
+
+
+async def test_plan_over_the_step_limit_fails(fake, graph):
+    fake.steps = [f"step {i}" for i in range(MAX_PLAN_STEPS + 1)]
+    config, result = await start(graph, "do x")
+    snapshot = await graph.aget_state(config)
+    assert "__interrupt__" not in result
+    assert workflow_status(snapshot) == "failed"
+    assert str(MAX_PLAN_STEPS) in snapshot.values["error"]
+
+
+async def test_plan_at_the_step_limit_is_accepted(fake, graph):
+    fake.steps = [f"step {i}" for i in range(MAX_PLAN_STEPS)]
+    config, _ = await start(graph, "do x")
+    assert workflow_status(await graph.aget_state(config)) == "awaiting approval"
 
 
 async def test_threads_are_independent(fake, graph):
@@ -147,14 +165,37 @@ async def test_execute_retries_a_server_error(fake, graph):
     assert fake.attempts == 4  # 1 planner call + 1 failed execute + 1 success per step
 
 
-async def test_client_error_is_not_retried(fake, graph):
+async def test_client_error_fails_the_workflow_without_retrying(fake, graph):
     fake.failures = [HttpError(401)]
-    with pytest.raises(HttpError):
-        await start(graph, "do x")
+    config, _ = await start(graph, "do x")
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "failed"
+    assert snapshot.values["error"] == "LLM request rejected (HTTP 401)"
     assert fake.attempts == 1
 
 
-async def test_exhausted_retries_leave_the_workflow_stopped(fake, graph):
+async def test_client_error_during_execution_fails_the_workflow(fake, graph):
+    config, _ = await start(graph, "do x")
+    fake.failures = [HttpError(400)]
+    await graph.ainvoke(Command(resume="yes"), config)
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "failed"
+    assert "400" in snapshot.values["error"]
+    assert snapshot.values["results"] == []
+    assert fake.attempts == 2
+
+
+@pytest.mark.parametrize("code, expected", [(400, True), (401, True), (499, True), (408, False), (409, False), (429, False), (500, False)])
+def test_is_permanent_by_status_code(code, expected):
+    assert is_permanent(HttpError(code)) is expected
+
+
+def test_is_permanent_needs_an_integer_status_code():
+    assert is_permanent(RuntimeError("bug")) is False
+    assert is_permanent(Exception("network down")) is False
+
+
+async def test_server_error_that_exhausts_retries_is_still_resumable(fake, graph):
     config, _ = await start(graph, "do x")
     fake.failures = [HttpError(503)] * 3
     with pytest.raises(HttpError):
@@ -340,6 +381,61 @@ async def test_planner_prompt_lists_tools(fake, fake_tools, graph):
     await start(graph, "do x")
     assert "- lookup: Look something up." in fake.plan_prompts[0]
     assert "- save: Save text." in fake.plan_prompts[0]
+
+
+async def test_whitespace_reply_fails_the_step_instead_of_completing(fake, graph):
+    fake.replies = [AIMessage("result 1"), AIMessage("   ")]
+    config, _ = await approved(graph)
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "failed"
+    assert snapshot.values["results"] == ["result 1"]
+    assert len(snapshot.values["results"]) < len(snapshot.values["plan"])
+    assert snapshot.values["error"] == "Step 2 produced an empty result"
+
+
+def malformed(id: str = "1") -> AIMessage:
+    bad = {"name": "save", "args": "{bad", "id": id, "error": "bad json", "type": "invalid_tool_call"}
+    return AIMessage(content="", invalid_tool_calls=[bad])
+
+
+async def test_malformed_tool_call_gets_a_repair_round(fake, fake_tools, graph):
+    fake.steps = ["save it"]
+    fake.replies = [malformed(), AIMessage("repaired")]
+    config, _ = await approved(graph)
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+    assert any(isinstance(m, HumanMessage) and m.content == MALFORMED_PROMPT for m in fake.messages_seen[1])
+    assert (await graph.aget_state(config)).values["results"] == ["repaired"]
+
+
+async def test_malformed_tool_calls_forever_fail_at_the_round_cap(fake, fake_tools, graph):
+    fake.steps = ["save it"]
+    fake.replies = [malformed(str(i)) for i in range(MAX_TOOL_ROUNDS + 4)]
+    config, _ = await approved(graph)
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "failed"
+    assert snapshot.values["results"] == []
+    assert fake.bound_calls == MAX_TOOL_ROUNDS
+
+
+def snapshot_of(values: dict, next: tuple = ()) -> StateSnapshot:
+    return StateSnapshot(
+        values=values, next=next, config={}, metadata=None, created_at=None, parent_config=None, tasks=(), interrupts=()
+    )
+
+
+async def test_status_is_failed_for_a_finished_graph_with_missing_results():
+    values = {"request": "x", "plan": ["a", "b"], "results": ["r"], "decision": "approve"}
+    assert workflow_status(snapshot_of(values)) == "failed"
+
+
+async def test_status_is_failed_when_the_outcome_says_so():
+    values = {"request": "x", "plan": ["a"], "results": [], "decision": "approve", "outcome": "failed"}
+    assert workflow_status(snapshot_of(values)) == "failed"
+
+
+async def test_status_stopped_wins_over_missing_results():
+    values = {"request": "x", "plan": ["a", "b"], "results": ["r"], "decision": "approve"}
+    assert workflow_status(snapshot_of(values, next=("execute",))) == "stopped"
 
 
 def thread_of(config: RunnableConfig) -> str:

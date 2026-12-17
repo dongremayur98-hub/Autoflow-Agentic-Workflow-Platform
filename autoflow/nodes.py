@@ -9,11 +9,12 @@ from langgraph.types import default_retry_on, interrupt  # pyright: ignore[repor
 from autoflow import ledger, mcp_client
 from autoflow.config import llm
 from autoflow.execution import execute_call, stored_message
-from autoflow.prompts import EXECUTOR_PROMPT, FINISH_PROMPT, PLANNER_PROMPT, REVISION_PROMPT
+from autoflow.prompts import EXECUTOR_PROMPT, FINISH_PROMPT, MALFORMED_PROMPT, PLANNER_PROMPT, REVISION_PROMPT
 from autoflow.state import Plan, WorkflowState
 from autoflow.tools import find_tool, is_read_only, is_safe_to_repeat
 
 MAX_TOOL_ROUNDS = 6
+MAX_PLAN_STEPS = 10
 
 
 def tool_list() -> str:
@@ -48,15 +49,39 @@ def is_transient(exc: Exception) -> bool:
     return default_retry_on(exc)
 
 
+def is_permanent(exc: Exception) -> bool:
+    # A rejected request (bad key, bad request) can't be fixed by retrying or resuming, so it ends the workflow.
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and 400 <= status <= 499 and not is_transient(exc)
+
+
+def fail(message: str) -> dict:
+    return {"outcome": "failed", "error": message}
+
+
+def rejected(exc: Exception) -> dict:
+    # Only the status code goes into the error: the provider's message can echo the request or key details.
+    return fail(f"LLM request rejected (HTTP {getattr(exc, 'status_code')})")
+
+
 async def plan_node(state: WorkflowState) -> dict:
     revision = ""
     if state.feedback:
         revision = REVISION_PROMPT.format(plan="\n".join(state.plan), feedback=state.feedback)
     prompt = PLANNER_PROMPT.format(request=state.request, revision=revision, tools=tool_list())
     # json_schema uses the provider's native structured output; the default tool-calling mode can return None.
-    plan = await llm.with_structured_output(Plan, method="json_schema").ainvoke(prompt)
+    try:
+        plan = await llm.with_structured_output(Plan, method="json_schema").ainvoke(prompt)
+    except Exception as e:
+        if is_permanent(e):
+            return rejected(e)
+        raise
     if not isinstance(plan, Plan):
         raise ValueError("The planner returned no plan.")
+    if not plan.steps:
+        return fail("The plan is empty")
+    if len(plan.steps) > MAX_PLAN_STEPS:
+        return fail(f"The plan has {len(plan.steps)} steps; the limit is {MAX_PLAN_STEPS}")
     return {"plan": plan.steps, "results": [], "decision": "", "feedback": ""}
 
 
@@ -79,17 +104,27 @@ async def execute_node(state: WorkflowState) -> dict:
     conversation = state.messages + new
 
     at_cap = state.tool_rounds >= MAX_TOOL_ROUNDS
-    if at_cap:
-        reply = await llm.ainvoke(conversation + [HumanMessage(FINISH_PROMPT)])
-    else:
-        model = llm.bind_tools(mcp_client.tools) if mcp_client.tools else llm
-        reply = await model.ainvoke(conversation)
+    try:
+        if at_cap:
+            reply = await llm.ainvoke(conversation + [HumanMessage(FINISH_PROMPT)])
+        else:
+            model = llm.bind_tools(mcp_client.tools) if mcp_client.tools else llm
+            reply = await model.ainvoke(conversation)
+    except Exception as e:
+        if is_permanent(e):
+            return rejected(e)
+        raise
 
     if isinstance(reply, AIMessage) and reply.tool_calls and not at_cap:
         # Answers are matched to calls by id; an empty id would make every empty-id call look answered at once.
         for call in reply.tool_calls:
             call["id"] = call["id"] or f"call_{uuid4().hex}"
         return {"messages": new + [reply], "tool_rounds": state.tool_rounds + 1}
+    if isinstance(reply, AIMessage) and reply.invalid_tool_calls and not reply.tool_calls and not at_cap:
+        # Let the model repair its call; the round count keeps a model that never manages it from looping.
+        return {"messages": new + [reply, HumanMessage(MALFORMED_PROMPT)], "tool_rounds": state.tool_rounds + 1}
+    if not reply.text.strip():
+        return fail(f"Step {len(state.results) + 1} produced an empty result")
     return {
         "results": state.results + [reply.text],
         "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)],
@@ -170,6 +205,10 @@ async def reconcile_node(state: WorkflowState, config: RunnableConfig) -> dict:
     return {"outcome": "", "error": ""}
 
 
+def route_after_plan(state: WorkflowState) -> str:
+    return END if state.outcome == "failed" else "approve_plan"
+
+
 def route_after_plan_approval(state: WorkflowState) -> str:
     if state.decision == "revise":
         return "plan"
@@ -183,7 +222,11 @@ def route_after_tools(state: WorkflowState) -> str:
 
 
 def route_after_execute(state: WorkflowState) -> str:
+    if state.outcome == "failed":
+        return END
     message = state.messages[-1] if state.messages else None
     if isinstance(message, AIMessage) and message.tool_calls:
         return "approve_tools" if any(needs_approval(c) for c in message.tool_calls) else "tools"
+    if state.messages:
+        return "execute"
     return "execute" if len(state.results) < len(state.plan) else END

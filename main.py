@@ -95,6 +95,8 @@ async def drive(workflow_id: str, request: str | None = None):
             print(f"\n## {step}\n{output}")
     elif status == "stopped":
         print(f"\nWorkflow stopped. Resume with: uv run python main.py open {workflow_id}")
+    elif status == "failed":
+        print(f"\nWorkflow failed: {snapshot.values.get('error') or 'it ended without a result for every step'}")
     else:
         print(f"\nWorkflow {status}.")
 

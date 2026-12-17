@@ -73,7 +73,7 @@ async def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOu
         results=snapshot.values.get("results", []),
         pending=snapshot.interrupts[0].value if snapshot.interrupts else None,
         interrupt_id=snapshot.interrupts[0].id if snapshot.interrupts else None,
-        error=error,
+        error=error or snapshot.values.get("error") or None,
     )
 
 
