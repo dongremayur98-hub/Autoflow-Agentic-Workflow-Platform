@@ -20,6 +20,7 @@ class FakePlanner:
         self.llm = llm
 
     async def ainvoke(self, prompt):
+        self.llm.fail_next()
         self.llm.plan_prompts.append(str(prompt))
         return None if self.llm.steps is None else Plan(steps=self.llm.steps)
 
@@ -34,6 +35,13 @@ class FakeLLM:
         self.bound: list[str] = []
         self.bound_calls = 0
         self.messages_seen: list[list] = []
+        self.failures: list[BaseException] = []
+        self.attempts = 0
+
+    def fail_next(self):
+        self.attempts += 1
+        if self.failures:
+            raise self.failures.pop(0)
 
     def with_structured_output(self, schema, **kwargs):
         return FakePlanner(self)
@@ -43,6 +51,7 @@ class FakeLLM:
         return FakeBound(self)
 
     async def ainvoke(self, prompt):
+        self.fail_next()
         if self.fail_on_step:
             raise self.fail_on_step("LLM unavailable")
         self.step_prompts.append(str(prompt))

@@ -1,7 +1,7 @@
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolCall, ToolMessage
 from langgraph.graph import END
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
-from langgraph.types import interrupt
+from langgraph.types import default_retry_on, interrupt  # pyright: ignore[reportPrivateImportUsage]  # documented API, just not re-exported
 
 from autoflow import mcp_client
 from autoflow.config import llm
@@ -23,6 +23,14 @@ def last_ai_message(state: WorkflowState) -> AIMessage | None:
 def needs_approval(call: ToolCall) -> bool:
     tool = find_tool(call["name"])
     return tool is None or not is_read_only(tool)
+
+
+def is_transient(exc: Exception) -> bool:
+    # LangGraph's default would also retry 400/401, which can never succeed. status_code keeps this provider-agnostic.
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status in (408, 409, 429) or status >= 500
+    return default_retry_on(exc)
 
 
 async def plan_node(state: WorkflowState) -> dict:

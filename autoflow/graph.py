@@ -1,11 +1,12 @@
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import StateSnapshot
+from langgraph.types import RetryPolicy, StateSnapshot
 
 from autoflow.nodes import (
     approve_plan_node,
     approve_tools_node,
     execute_node,
+    is_transient,
     plan_node,
     route_after_execute,
     route_after_plan_approval,
@@ -13,11 +14,13 @@ from autoflow.nodes import (
 )
 from autoflow.state import WorkflowState
 
+llm_retry = RetryPolicy(max_attempts=3, initial_interval=1.0, retry_on=is_transient)
+
 builder = StateGraph(WorkflowState)
 
-builder.add_node("plan", plan_node)
+builder.add_node("plan", plan_node, retry_policy=llm_retry)
 builder.add_node("approve_plan", approve_plan_node)
-builder.add_node("execute", execute_node)
+builder.add_node("execute", execute_node, retry_policy=llm_retry)
 builder.add_node("approve_tools", approve_tools_node)
 builder.add_node("tools", tools_node)
 

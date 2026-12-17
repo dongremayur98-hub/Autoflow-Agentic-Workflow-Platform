@@ -7,6 +7,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from autoflow.graph import builder, config_for, workflow_status
+from autoflow.nodes import is_transient
 from autoflow.state import WorkflowState
 
 pytestmark = pytest.mark.anyio
@@ -104,6 +105,58 @@ async def test_status_stopped_when_step_fails(fake, graph):
     with pytest.raises(RuntimeError):
         await graph.ainvoke(Command(resume="yes"), config)
     assert workflow_status(await graph.aget_state(config)) == "stopped"
+
+
+class HttpError(Exception):
+    def __init__(self, status_code: int):
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [(408, True), (429, True), (500, True), (503, True), (400, False), (401, False), (404, False)],
+)
+def test_is_transient_by_status_code(code, expected):
+    assert is_transient(HttpError(code)) is expected
+
+
+def test_is_transient_without_status_code():
+    assert is_transient(Exception("network down")) is True
+    assert is_transient(RuntimeError("bug")) is False
+
+
+async def test_planner_retries_a_rate_limit(fake, graph):
+    fake.failures = [HttpError(429)]
+    config, _ = await start(graph, "do x")
+    assert workflow_status(await graph.aget_state(config)) == "awaiting approval"
+    assert fake.attempts == 2
+
+
+async def test_execute_retries_a_server_error(fake, graph):
+    config, _ = await start(graph, "do x")
+    fake.failures = [HttpError(503)]
+    await graph.ainvoke(Command(resume="yes"), config)
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "completed"
+    assert len(snapshot.values["results"]) == 2
+    assert fake.attempts == 4  # 1 planner call + 1 failed execute + 1 success per step
+
+
+async def test_client_error_is_not_retried(fake, graph):
+    fake.failures = [HttpError(401)]
+    with pytest.raises(HttpError):
+        await start(graph, "do x")
+    assert fake.attempts == 1
+
+
+async def test_exhausted_retries_leave_the_workflow_stopped(fake, graph):
+    config, _ = await start(graph, "do x")
+    fake.failures = [HttpError(503)] * 3
+    with pytest.raises(HttpError):
+        await graph.ainvoke(Command(resume="yes"), config)
+    assert workflow_status(await graph.aget_state(config)) == "stopped"
+    assert fake.attempts == 4  # 1 planner call + 3 failed execute attempts
 
 
 def tc(name: str, args: dict, id: str) -> dict:

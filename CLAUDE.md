@@ -36,6 +36,7 @@ Built so far: everything in the layout above.
 - `execute` calls the LLM with the MCP tools bound. The step's tool conversation lives in `state.messages` (`add_messages` reducer) and is cleared with `RemoveMessage(REMOVE_ALL_MESSAGES)` when the step ends. After `MAX_TOOL_ROUNDS = 6` it must answer without tools.
 - A tool call needs approval unless its MCP annotations say `readOnlyHint: true` (missing annotations ⇒ approval). `approve_tools` pauses with `interrupt({"kind": "tool", "tool_calls": [{"name", "args"}]})` listing only those calls. `yes`/`y` runs them; anything else becomes a `ToolMessage` telling the LLM it was denied, not to retry, and to say so in its result. Read-only calls in the same batch still run.
 - `tools` turns unknown tools and tool exceptions into error `ToolMessage`s; a tool failure never stops the workflow.
+- `plan` and `execute` carry `llm_retry` (`RetryPolicy`, 3 attempts, 1s backoff). `is_transient` in `nodes.py` retries 408/409/429/5xx and errors without a `status_code` (connection/timeout), never other 4xx. It reads `status_code` so it works for any provider. The provider SDK (Groq: 2 retries) retries underneath. A failed attempt writes nothing to state, so retrying is safe; tool calls are not retried.
 - The planner prompt lists the available tools. `config_for()` sets `recursion_limit=100`, because each tool round is two graph steps.
 
 ## Persistence (phase 2)
@@ -68,7 +69,7 @@ Built so far: everything in the layout above.
 - Async tests use anyio's pytest plugin (`pytestmark = pytest.mark.anyio`). The session-scoped `anyio_backend` keeps one event loop for the whole run, because the async pool is bound to the loop that opened it.
 - A psycopg pool can't be reopened once closed: the session-scoped `database` fixture in conftest is the only place tests open and close it. Tests that call `main.run()` must stub `init_db`/`close_db`.
 - API tests use `httpx.AsyncClient(transport=ASGITransport(app=app))`, which skips the lifespan and shares the test's loop (not `TestClient`, which runs its own loop).
-- `fake_tools` swaps `mcp_client.tools` for `lookup` (read-only), `save` (no annotations) and `boom` (raises). `FakeLLM.replies` scripts tool-call replies. `tests/test_tools.py` starts the real notes server over stdio against `autoflow_test`.
+- `fake_tools` swaps `mcp_client.tools` for `lookup` (read-only), `save` (no annotations) and `boom` (raises). `FakeLLM.replies` scripts tool-call replies; `FakeLLM.failures` is a list of exceptions raised one per LLM call (planner or step) before it succeeds, and `FakeLLM.attempts` counts every call. Retry tests wait for real backoff (a few seconds); `fail_on_step = RuntimeError` is instant because `RuntimeError` is never retried. `tests/test_tools.py` starts the real notes server over stdio against `autoflow_test`.
 - Simulate Ctrl-C in async tests by cancelling the task (that's what `asyncio.run` does), not by raising `KeyboardInterrupt` inside a task.
 
 ## Commands
