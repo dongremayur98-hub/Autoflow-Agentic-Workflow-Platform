@@ -81,3 +81,12 @@ async def test_unknown_approval_policy_names_the_server(tmp_path):
     path.write_text(json.dumps({"notes": {"transport": "stdio", "command": "uv", "args": [], "approval": "sometimes"}}))
     with pytest.raises(ToolServerError, match="MCP server 'notes' failed to start: unknown approval policy 'sometimes'"):
         await connect_tools(path)
+
+
+async def test_server_side_tool_error_comes_back_as_an_error_message(notes_config):
+    await connect_tools(notes_config)
+    read = find_tool("read_note")
+    assert read is not None
+    reply = await read.ainvoke({"type": "tool_call", "name": "read_note", "args": {"note_id": 999999}, "id": "c1"})
+    assert reply.status == "error"
+    assert "No note with id 999999" in str(reply.content)
