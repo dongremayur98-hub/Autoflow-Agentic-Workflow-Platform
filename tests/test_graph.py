@@ -1,46 +1,11 @@
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
-import autoflow.nodes
 from autoflow.graph import graph
-from autoflow.state import Plan, WorkflowState
-
-STEPS = ["research the market", "write the memo"]
-
-
-class FakePlanner:
-    def __init__(self, llm: "FakeLLM"):
-        self.llm = llm
-
-    def invoke(self, prompt):
-        self.llm.plan_prompts.append(str(prompt))
-        return None if self.llm.steps is None else Plan(steps=self.llm.steps)
-
-
-class FakeLLM:
-    def __init__(self, steps: list[str] | None):
-        self.steps = steps
-        self.plan_prompts: list[str] = []
-        self.step_prompts: list[str] = []
-
-    def with_structured_output(self, schema, **kwargs):
-        return FakePlanner(self)
-
-    def invoke(self, prompt):
-        self.step_prompts.append(str(prompt))
-        return AIMessage(content=f"result {len(self.step_prompts)}")
-
-
-@pytest.fixture
-def fake(monkeypatch):
-    llm = FakeLLM(list(STEPS))
-    monkeypatch.setattr(autoflow.nodes, "llm", llm)
-    return llm
-
+from autoflow.state import WorkflowState
 
 def start(request: str):
     config: RunnableConfig = {"configurable": {"thread_id": uuid4().hex}}
@@ -49,7 +14,7 @@ def start(request: str):
 
 def test_pauses_with_plan(fake):
     _, result = start("do x")
-    assert result["__interrupt__"][0].value["plan"] == STEPS
+    assert result["__interrupt__"][0].value["plan"] == ["research the market", "write the memo"]
     assert fake.step_prompts == []
 
 
