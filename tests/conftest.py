@@ -112,6 +112,18 @@ async def empty_ledger():
         await conn.execute(text("TRUNCATE tool_executions, audit_events"))
 
 
+@pytest.fixture
+async def actor_keys(database) -> dict[str, str]:
+    from autoflow import auth
+
+    async with engine.begin() as conn:
+        await conn.execute(text("TRUNCATE actors, workflows CASCADE"))
+    keys = {}
+    for label, role in [("requester", "requester"), ("other_requester", "requester"), ("approver", "approver"), ("admin", "admin")]:
+        _, keys[label] = await auth.create_actor(label, role)
+    return keys
+
+
 # Async and on `database`: tools_node records every call in the tool_executions table.
 @pytest.fixture
 async def fake_tools(monkeypatch, database):

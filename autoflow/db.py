@@ -9,7 +9,7 @@ from langgraph.graph.state import CompiledStateGraph
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
-from sqlalchemy import BigInteger, Boolean, Identity, Integer, Text, func, select, text
+from sqlalchemy import BigInteger, Boolean, ForeignKey, Identity, Integer, Text, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -43,12 +43,25 @@ def include_in_migrations(obj, name, type_, reflected, compare_to) -> bool:
     return not (type_ == "table" and reflected and compare_to is None)
 
 
+class Actor(Base):
+    __tablename__ = "actors"
+
+    id: Mapped[int] = mapped_column(Integer, Identity(), primary_key=True)
+    name: Mapped[str] = mapped_column(Text, unique=True)
+    role: Mapped[str] = mapped_column(Text)
+    key_hash: Mapped[str] = mapped_column(Text, unique=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
 class Workflow(Base):
     __tablename__ = "workflows"
 
     id: Mapped[str] = mapped_column(primary_key=True)
     request: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    owner_actor_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("actors.id", ondelete="SET NULL"), nullable=True
+    )
 
 
 class ToolExecution(Base):
@@ -116,13 +129,16 @@ async def close_db() -> None:
     await engine.dispose()
 
 
-async def add_workflow(workflow_id: str, request: str) -> None:
+async def add_workflow(workflow_id: str, request: str, owner_actor_id: int | None = None) -> None:
     async with AsyncSession(engine) as session:
-        session.add(Workflow(id=workflow_id, request=request))
+        session.add(Workflow(id=workflow_id, request=request, owner_actor_id=owner_actor_id))
         await session.commit()
 
 
-async def list_workflows(limit: int = 20) -> list[Workflow]:
+async def list_workflows(limit: int = 20, owner_actor_id: int | None = None) -> list[Workflow]:
+    query = select(Workflow).order_by(Workflow.created_at.desc()).limit(limit)
+    if owner_actor_id is not None:
+        query = query.where(Workflow.owner_actor_id == owner_actor_id)
     async with AsyncSession(engine, expire_on_commit=False) as session:
-        result = await session.scalars(select(Workflow).order_by(Workflow.created_at.desc()).limit(limit))
+        result = await session.scalars(query)
         return list(result)

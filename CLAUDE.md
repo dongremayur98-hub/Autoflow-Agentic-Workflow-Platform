@@ -24,8 +24,8 @@ autoflow/  __init__.py config.py policy.py state.py prompts.py nodes.py graph.py
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
-alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py 0002_tool_executions.py 0003_audit_events.py
-tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_ledger.py test_audit.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py
+alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py 0002_tool_executions.py 0004_actors.py 0003_audit_events.py
+tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_ledger.py test_audit.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py test_auth.py
 docs/superpowers/specs/   # design docs
 docs/superpowers/plans/   # one plan per phase
 ```
@@ -106,6 +106,12 @@ Built so far: everything in the layout above.
 - The notes server's tools: `search_notes`, `read_note` (read-only), `save_note`, `delete_note` (`destructiveHint`). `save_note` takes an optional `idempotency_key` (hidden from the LLM): a key already used returns the earlier `{"id"}` and saves nothing (`INSERT ... ON CONFLICT DO NOTHING`, race-safe); no key (or an empty or blank one) always inserts. Notes live in the `notes` table, which the server creates on start; `create_tables()` also adds the `idempotency_key` column and unique index to an existing table, because the server is standalone and doesn't use Alembic.
 - **Schema pinning:** `policy.schema_hash(tool)` is sha256 of canonical JSON of name, description and input schema, taken before `hide_idempotency_key` edits the schema. A tool policy with `"sha256"` set that differs from the loaded tool is dropped and audited as `tool_pin_mismatch` (a changed description is a "rug pull"); no `sha256` loads as before. `connect_tools(path, enforce_pins=True)` also stores `server` and `schema_hash` in `tool.metadata`. `uv run python -m autoflow.policy hashes` prints `server.tool  <hash>` for every policy-listed tool without enforcing pins. After a deliberate server upgrade, run it and re-pin in `mcp_servers.json`. All five tools are pinned.
 - **Threat model:** read-only tools run without asking. So a prompt-injected web page could get the model to `search_notes` and then `fetch` a URL carrying the results, and a third-party server can falsely mark a write tool read-only (MCP annotations are untrusted hints). Mitigation: the per-server `policy` in `mcp_servers.json` (`autoflow/policy.py`). It is default deny: a server without `policy` fails to start, and a tool the policy doesn't list is never loaded, so the model can't see it. Each tool has a `class` (`read`, `write`, `destructive`) that overrides the server's `readOnlyHint`; annotations may only make things stricter (`destructiveHint` forces not-read-only). Other keys: `timeout_s`, `max_output_bytes` (default `TOOL_MAX_OUTPUT_BYTES`, 50000), `untrusted`, `egress`, `args` (`schemes`, `block_private`), `sha256`; an unknown key or class is an error. `tools.policy_of/is_untrusted/is_egress` read it from `tool.metadata["policy"]`. `"approval": "always"` still ignores annotations and asks before every call. `fetch` is pinned (`mcp-server-fetch==2026.12.11`) and marked `untrusted` and `egress`.
+
+## Actors and API keys (phase 3, task 7)
+- `actors` table (`Actor` in `db.py`, migration `0004`): id, unique name, role (`requester`, `approver`, `admin`), unique `key_hash`, created_at. `workflows.owner_actor_id` is a nullable FK (ON DELETE SET NULL); `add_workflow(..., owner_actor_id=None)` and `list_workflows(limit, owner_actor_id=None)` (filters only when given).
+- `autoflow/auth.py`: `create_actor(name, role)` returns `(Actor, raw_key)`; the key (`af_` + 32 random bytes) is shown once and only its SHA-256 is stored (no salt: the key is high-entropy). Unknown role or duplicate name raises `ValueError`. `find_actor(key)` returns the frozen `Actor` dataclass or `None`.
+- Create actors with `uv run python -m autoflow.auth create <name> <role>`. The first admin is made this way (needs DB access). The CLI uses only the engine, not `init_db`.
+- Test fixture `actor_keys` truncates `actors, workflows CASCADE` and returns raw keys for `requester`, `other_requester`, `approver`, `admin`.
 
 ## Testing
 - Tests swap the model with the `fake` fixture from `tests/conftest.py`; they never call a real LLM.
