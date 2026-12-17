@@ -1,0 +1,66 @@
+import json
+from uuid import uuid4
+
+import pytest
+from langchain_core.tools import StructuredTool
+from sqlalchemy import text
+
+from autoflow import mcp_client
+from autoflow.db import engine
+from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
+from autoflow.tools import find_tool, is_read_only
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+async def notes_config(tmp_path, database):
+    path = tmp_path / "servers.json"
+    path.write_text(json.dumps({
+        "notes": {
+            "transport": "stdio",
+            "command": "uv",
+            "args": ["run", "python", "mcp_servers/notes_server.py"],
+            "env": {"DATABASE_URL": "${DATABASE_URL}"},
+        }
+    }))
+    yield path
+    await close_tools()
+
+
+async def test_connect_loads_notes_tools_with_read_only_flags(notes_config):
+    await connect_tools(notes_config)
+    flags = {t.name: is_read_only(t) for t in mcp_client.tools}
+    assert flags == {"search_notes": True, "read_note": True, "save_note": False, "delete_note": False}
+
+
+async def test_saved_note_lands_in_the_test_database(notes_config):
+    await connect_tools(notes_config)
+    save = find_tool("save_note")
+    assert save is not None
+    title = uuid4().hex
+    await save.ainvoke({"title": title, "body": "b"})
+    async with engine.connect() as conn:
+        count = (await conn.execute(text("SELECT count(*) FROM notes WHERE title = :t"), {"t": title})).scalar()
+    assert count == 1
+
+
+def test_tool_without_annotations_is_not_read_only():
+    bare = StructuredTool.from_function(lambda: "x", name="bare", description="d")
+    assert is_read_only(bare) is False
+
+
+async def test_server_that_cannot_start_names_itself(tmp_path):
+    path = tmp_path / "servers.json"
+    path.write_text(json.dumps({"broken": {"transport": "stdio", "command": "definitely-not-a-command", "args": []}}))
+    with pytest.raises(ToolServerError, match="MCP server 'broken' failed to start"):
+        await connect_tools(path)
+    assert mcp_client.tools == []
+
+
+async def test_missing_env_var_names_server_and_variable(tmp_path, monkeypatch):
+    monkeypatch.delenv("NOT_SET_ANYWHERE", raising=False)
+    path = tmp_path / "servers.json"
+    path.write_text(json.dumps({"notes": {"transport": "stdio", "command": "uv", "args": [], "env": {"X": "${NOT_SET_ANYWHERE}"}}}))
+    with pytest.raises(ToolServerError, match="MCP server 'notes' failed to start: environment variable NOT_SET_ANYWHERE is not set"):
+        await connect_tools(path)

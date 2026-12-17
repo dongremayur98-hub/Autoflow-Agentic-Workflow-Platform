@@ -1,0 +1,13 @@
+{
+  "notes": {
+    "transport": "stdio",
+    "command": "uv",
+    "args": ["run", "python", "mcp_servers/notes_server.py"],
+    "env": {"DATABASE_URL": "${DATABASE_URL}"}
+  },
+  "fetch": {
+    "transport": "stdio",
+    "command": "uvx",
+    "args": ["mcp-server-fetch"]
+  }
+}
