@@ -1,33 +1,91 @@
+import sys
 from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
+from psycopg import OperationalError
 
-from autoflow.graph import graph
+from autoflow.db import add_workflow, init_db, list_workflows, pool
+from autoflow.graph import graph, workflow_status
 from autoflow.state import WorkflowState
 
 
-def main():
-    request = input("What should the workflow do?\n> ").strip()
-    config: RunnableConfig = {"configurable": {"thread_id": uuid4().hex}}
-    result = graph.invoke(WorkflowState(request=request), config)
+def config_for(workflow_id: str) -> RunnableConfig:
+    return {"configurable": {"thread_id": workflow_id}}
 
-    while "__interrupt__" in result:
-        plan = result["__interrupt__"][0].value["plan"]
-        print("\nProposed plan:")
-        for i, step in enumerate(plan, 1):
-            print(f"  {i}. {step}")
-        answer = ""
-        while not answer:
-            answer = input("\nApprove? (yes / no / or type changes)\n> ").strip()
-        result = graph.invoke(Command(resume=answer), config)
 
-    if result["decision"] == "reject":
-        print("\nWorkflow rejected.")
+def drive(workflow_id: str):
+    config = config_for(workflow_id)
+    snapshot = graph.get_state(config)
+    try:
+        while snapshot.interrupts:
+            print("\nProposed plan:")
+            for i, step in enumerate(snapshot.interrupts[0].value["plan"], 1):
+                print(f"  {i}. {step}")
+            answer = ""
+            while not answer:
+                answer = input("\nApprove? (yes / no / or type changes)\n> ").strip()
+            graph.invoke(Command(resume=answer), config)
+            snapshot = graph.get_state(config)
+    except (KeyboardInterrupt, EOFError):
+        print(f"\nSaved. Continue with: uv run python main.py open {workflow_id}")
         return
-    for step, output in zip(result["plan"], result["results"]):
+
+    status = workflow_status(snapshot)
+    if status != "completed":
+        print(f"\nWorkflow {status}.")
+        return
+    for step, output in zip(snapshot.values["plan"], snapshot.values["results"]):
         print(f"\n## {step}\n{output}")
 
 
+def new():
+    request = input("What should the workflow do?\n> ").strip()
+    workflow_id = uuid4().hex
+    add_workflow(workflow_id, request)
+    print(f"Workflow {workflow_id}")
+    graph.invoke(WorkflowState(request=request), config_for(workflow_id))
+    drive(workflow_id)
+
+
+def history():
+    workflows = list_workflows()
+    if not workflows:
+        print("No workflows yet.")
+    for w in workflows:
+        status = workflow_status(graph.get_state(config_for(w.id)))
+        print(f"{w.id}  {w.created_at:%Y-%m-%d %H:%M}  {status:<17}  {w.request[:60]}")
+
+
+def open_workflow(workflow_id: str):
+    if workflow_status(graph.get_state(config_for(workflow_id))) == "not found":
+        print("No workflow with that id.")
+        return
+    drive(workflow_id)
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    try:
+        init_db()
+        if not args:
+            new()
+        elif args[0] == "history":
+            history()
+        elif args[0] == "open" and len(args) == 2:
+            open_workflow(args[1])
+        else:
+            print("Usage: uv run python main.py [history | open <id>]")
+            return 2
+    except OperationalError:
+        print("Can't reach Postgres. Start it with: brew services start postgresql@16")
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")
+    finally:
+        pool.close()
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

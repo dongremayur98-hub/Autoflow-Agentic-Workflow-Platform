@@ -1,11 +1,13 @@
 from uuid import uuid4
 
+import psycopg
 import pytest
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 from sqlalchemy import text
 
+import autoflow.db
 from autoflow.config import DATABASE_URL
 from autoflow.db import add_workflow, engine, init_db, list_workflows, pool
 from autoflow.graph import builder, graph, workflow_status
@@ -55,3 +57,9 @@ def test_paused_workflow_survives_restart(fake):
         assert workflow_status(restarted.get_state(config)) == "awaiting approval"
         result = restarted.invoke(Command(resume="yes"), config)
     assert result["results"] == ["result 1", "result 2"]
+
+
+def test_init_db_fails_fast_when_postgres_unreachable(monkeypatch):
+    monkeypatch.setattr(autoflow.db, "DATABASE_URL", "postgresql://localhost:1/autoflow_test")
+    with pytest.raises(psycopg.OperationalError):
+        init_db()

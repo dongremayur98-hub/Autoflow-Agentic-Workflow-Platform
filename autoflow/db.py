@@ -1,5 +1,6 @@
 from datetime import datetime
 
+import psycopg
 from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import Connection
 from psycopg.rows import DictRow, dict_row
@@ -33,6 +34,8 @@ class Workflow(Base):
 
 
 def init_db() -> None:
+    # One plain attempt first: a pool would retry in the background and flood the terminal with warnings.
+    psycopg.connect(DATABASE_URL, connect_timeout=5).close()
     pool.open(wait=True, timeout=5)
     checkpointer.setup()
     Base.metadata.create_all(engine)
