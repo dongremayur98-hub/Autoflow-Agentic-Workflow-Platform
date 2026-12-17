@@ -6,7 +6,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from autoflow import ledger
-from autoflow.db import ToolExecution, engine
+from autoflow.db import engine
+from autoflow.models import ToolExecution
 
 pytestmark = pytest.mark.anyio
 

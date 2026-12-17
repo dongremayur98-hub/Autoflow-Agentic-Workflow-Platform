@@ -11,7 +11,7 @@ from mcp.shared.exceptions import McpError
 
 from autoflow import ledger, mcp_client
 from autoflow.config import TOOL_TIMEOUT_SECONDS
-from autoflow.db import ToolExecution
+from autoflow.models import ToolExecution
 from autoflow.policy import shape_output
 from autoflow.tools import policy_of
 

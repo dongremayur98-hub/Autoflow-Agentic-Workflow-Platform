@@ -4,12 +4,13 @@ import psycopg
 import pytest
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 import autoflow.db
-from autoflow.config import DATABASE_URL
-from autoflow.db import add_workflow, engine, init_db, list_workflows, pool
+from autoflow.config import DATABASE_URL, DB_POOL_SIZE
+from autoflow.db import add_workflow, engine, init_db, list_workflows, pool, session
+from autoflow.models import Actor
 from autoflow.graph import builder, graph, workflow_status
 from autoflow.state import WorkflowState
 from tests.helpers import answer_pending
@@ -72,3 +73,27 @@ async def test_database_errors_do_not_leak_parameters(database):
         async with engine.connect() as conn:
             await conn.execute(text("SELECT CAST(:v AS jsonb)"), {"v": secret})
     assert "top-secret" not in str(caught.value)
+
+
+async def test_session_commits_on_success():
+    async with session() as s:
+        s.add(Actor(name="sess-ok", role="requester", key_hash="sess-ok-hash"))
+    async with session() as s:
+        found = await s.scalar(select(Actor).where(Actor.name == "sess-ok"))
+        assert found is not None
+        await s.delete(found)
+
+
+async def test_session_rolls_back_on_error():
+    with pytest.raises(RuntimeError):
+        async with session() as s:
+            s.add(Actor(name="sess-bad", role="requester", key_hash="sess-bad-hash"))
+            await s.flush()
+            raise RuntimeError("boom")
+    async with session() as s:
+        assert await s.scalar(select(Actor).where(Actor.name == "sess-bad")) is None
+
+
+async def test_pools_use_the_configured_size():
+    assert engine.pool.size() == DB_POOL_SIZE  # type: ignore[attr-defined]
+    assert pool.max_size == DB_POOL_SIZE

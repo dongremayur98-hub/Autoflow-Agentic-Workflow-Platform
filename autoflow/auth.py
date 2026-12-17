@@ -6,10 +6,9 @@ from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from autoflow.db import Actor as ActorRow
-from autoflow.db import engine
+from autoflow.db import engine, session
+from autoflow.models import Actor as ActorRow
 
 ROLES = ("requester", "approver", "admin")
 
@@ -41,18 +40,17 @@ async def create_actor(name: str, role: str) -> tuple[Actor, str]:
         raise ValueError(f"Unknown role {role!r}. Roles: {', '.join(ROLES)}")
     key = generate_key()
     try:
-        async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session() as s:
             row = ActorRow(name=name, role=role, key_hash=hash_key(key))
-            session.add(row)
-            await session.commit()
-            return Actor(row.id, row.name, row.role), key
+            s.add(row)
+        return Actor(row.id, row.name, row.role), key
     except IntegrityError:
         raise ValueError(f"An actor named {name!r} already exists") from None
 
 
 async def find_actor(key: str) -> Actor | None:
-    async with AsyncSession(engine) as session:
-        row = await session.scalar(select(ActorRow).where(ActorRow.key_hash == hash_key(key)))
+    async with session() as s:
+        row = await s.scalar(select(ActorRow).where(ActorRow.key_hash == hash_key(key)))
         return Actor(row.id, row.name, row.role) if row else None
 
 

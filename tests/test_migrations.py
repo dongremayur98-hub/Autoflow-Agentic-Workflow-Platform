@@ -8,7 +8,7 @@ from alembic.migration import MigrationContext
 from sqlalchemy import create_engine, text
 
 from autoflow.config import DATABASE_URL
-from autoflow.db import Base, include_in_migrations
+from autoflow.models import Base, include_in_migrations
 
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 

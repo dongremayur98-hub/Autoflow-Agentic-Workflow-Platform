@@ -11,7 +11,8 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from autoflow import approvals, audit
-from autoflow.db import Approval, SchemaOutOfDate, engine
+from autoflow.db import SchemaOutOfDate, engine
+from autoflow.models import Approval
 from autoflow.graph import builder, config_for, workflow_status
 from autoflow.mcp_client import ToolServerError
 

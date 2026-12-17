@@ -4,10 +4,10 @@ from datetime import timedelta
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from autoflow.config import APPROVAL_TTL_SECONDS
-from autoflow.db import Approval, engine
+from autoflow.db import session
+from autoflow.models import Approval
 from autoflow.ledger import strip_nul
 
 PLAN = "plan"
@@ -58,10 +58,10 @@ async def request(workflow_id: str, kind: str, round: int, payload: dict) -> App
         )
         .on_conflict_do_nothing(index_elements=["id"])
     )
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        await session.execute(insert_row)
-        await session.commit()
-        row = await session.get(Approval, approval)
+    async with session() as s:
+        await s.execute(insert_row)
+    async with session() as s:
+        row = await s.get(Approval, approval)
     if row is None:
         raise RuntimeError("approval row missing after insert")
     # Same round, different payload: the earlier row must not be silently reused for something else.
@@ -71,8 +71,8 @@ async def request(workflow_id: str, kind: str, round: int, payload: dict) -> App
 
 
 async def get(approval_id: str) -> Approval | None:
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        return await session.get(Approval, approval_id)
+    async with session() as s:
+        return await s.get(Approval, approval_id)
 
 
 async def decide(
@@ -94,28 +94,32 @@ async def decide(
         .returning(Approval)
         .execution_options(synchronize_session=False)
     )
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        won = (await session.execute(claim)).scalars().first()
+    # Raised after the block: leaving it by an exception would roll back the "expired" marking.
+    async with session() as s:
+        won = (await s.execute(claim)).scalars().first()
         if won is not None:
-            await session.commit()
             return won
         row = (
-            await session.execute(
-                select(Approval, Approval.expires_at <= func.now()).where(Approval.id == approval_id)
-            )
+            await s.execute(select(Approval, Approval.expires_at <= func.now()).where(Approval.id == approval_id))
         ).first()
         if row is None or row[0].workflow_id != workflow_id:
-            raise ApprovalNotFound(approval_id)
-        current, past_expiry = row
-        if current.status != PENDING:
-            raise ApprovalConflict("not_pending")
-        if past_expiry:
-            await session.execute(
-                update(Approval).where(Approval.id == approval_id, Approval.status == PENDING).values(status=EXPIRED)
-            )
-            await session.commit()
-            raise ApprovalConflict("expired")
-        raise ApprovalConflict("stale")
+            reason = None
+        else:
+            current, past_expiry = row
+            if current.status != PENDING:
+                reason = "not_pending"
+            elif past_expiry:
+                await s.execute(
+                    update(Approval)
+                    .where(Approval.id == approval_id, Approval.status == PENDING)
+                    .values(status=EXPIRED)
+                )
+                reason = "expired"
+            else:
+                reason = "stale"
+    if reason is None:
+        raise ApprovalNotFound(approval_id)
+    raise ApprovalConflict(reason)
 
 
 async def is_approved(workflow_id: str, payload_hash: str) -> bool:
@@ -125,5 +129,5 @@ async def is_approved(workflow_id: str, payload_hash: str) -> bool:
         Approval.status == APPROVED,
         Approval.payload_hash == payload_hash,
     )
-    async with AsyncSession(engine) as session:
-        return (await session.scalars(query)).first() is not None
+    async with session() as s:
+        return (await s.scalars(query)).first() is not None

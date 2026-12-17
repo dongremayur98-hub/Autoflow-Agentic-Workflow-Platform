@@ -16,7 +16,8 @@ import autoflow.mcp_client
 import autoflow.policy
 from autoflow import approvals, audit
 from autoflow.api import app
-from autoflow.db import Approval, ToolExecution, engine
+from autoflow.db import engine
+from autoflow.models import Approval, ToolExecution
 from autoflow.graph import builder, config_for, workflow_status
 from autoflow.mcp_client import close_tools, connect_tools
 from autoflow.policy import ArgRule, ToolPolicy

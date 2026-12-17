@@ -8,7 +8,7 @@ from langgraph.types import default_retry_on, interrupt  # pyright: ignore[repor
 
 from autoflow import approvals, audit, ledger, mcp_client
 from autoflow.config import llm
-from autoflow.db import Approval
+from autoflow.models import Approval
 from autoflow.execution import execute_call, stored_message
 from autoflow.policy import check_call
 from autoflow.prompts import EXECUTOR_PROMPT, FINISH_PROMPT, MALFORMED_PROMPT, PLANNER_PROMPT, REVISION_PROMPT

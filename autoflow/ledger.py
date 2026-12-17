@@ -4,9 +4,9 @@ from typing import Any, Literal
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from autoflow.db import ToolExecution, engine
+from autoflow.db import session
+from autoflow.models import ToolExecution
 
 STARTED = "started"
 SUCCEEDED = "succeeded"
@@ -52,10 +52,10 @@ async def begin(
         .on_conflict_do_nothing(index_elements=["idempotency_key"])
         .returning(ToolExecution.id)
     )
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        created = (await session.execute(stmt)).scalar() is not None
-        await session.commit()
-        row = await session.scalar(select(ToolExecution).where(ToolExecution.idempotency_key == key))
+    async with session() as s:
+        created = (await s.execute(stmt)).scalar() is not None
+    async with session() as s:
+        row = await s.scalar(select(ToolExecution).where(ToolExecution.idempotency_key == key))
     if row is None:
         raise RuntimeError(f"ledger row {key} vanished")
     if not created and (row.tool_name != tool_name or row.args_hash != args_hash):
@@ -64,28 +64,26 @@ async def begin(
 
 
 async def restart(key: str) -> None:
-    async with AsyncSession(engine) as session:
-        await session.execute(
+    async with session() as s:
+        await s.execute(
             update(ToolExecution)
             .where(ToolExecution.idempotency_key == key)
             .values(status=STARTED, attempt=ToolExecution.attempt + 1, finished_at=None)
         )
-        await session.commit()
 
 
 async def finish(key: str, status: str, result: object | None = None, error: str | None = None) -> None:
-    async with AsyncSession(engine) as session:
-        await session.execute(
+    async with session() as s:
+        await s.execute(
             update(ToolExecution)
             .where(ToolExecution.idempotency_key == key)
             .values(status=status, result=strip_nul(result), error=strip_nul(error), finished_at=func.now())
         )
-        await session.commit()
 
 
 async def unknown_for(workflow_id: str) -> list[ToolExecution]:
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        rows = await session.scalars(
+    async with session() as s:
+        rows = await s.scalars(
             select(ToolExecution)
             .where(ToolExecution.workflow_id == workflow_id, ToolExecution.status == OUTCOME_UNKNOWN)
             .order_by(ToolExecution.id)
@@ -109,9 +107,8 @@ async def resolve(key: str, decision: str, result: str = "") -> None:
         .values(**values)
         .returning(ToolExecution.id)
     )
-    async with AsyncSession(engine) as session:
-        updated = (await session.execute(stmt)).scalar() is not None
-        await session.commit()
+    async with session() as s:
+        updated = (await s.execute(stmt)).scalar() is not None
     if not updated:
         raise ValueError(f"ledger row {key} is not awaiting reconciliation")
 

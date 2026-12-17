@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import autoflow.config
 from autoflow import execution, ledger, mcp_client
-from autoflow.db import ToolExecution, engine
+from autoflow.db import engine
+from autoflow.models import ToolExecution
 from autoflow.execution import classify, execute_call, stored_message
 from autoflow.policy import ToolPolicy, shape_output
 from autoflow.tools import find_tool, is_safe_to_repeat
