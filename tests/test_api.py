@@ -256,22 +256,23 @@ async def test_resume_that_fails_again_is_reported_and_stays_resumable(client, w
     assert (await resume(client, wid)).json()["status"] == "completed"
 
 
-async def test_resume_after_an_interrupted_write_asks_for_approval_again(client, fake, fake_tools, crash_once):
+async def test_resume_after_an_interrupted_write_asks_for_reconciliation(client, fake, ledger_tools, finish_fails_once):
     fake.steps = ["save it"]
-    batch = [
-        {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"},
-        {"name": "crash", "args": {}, "id": "2", "type": "tool_call"},
-    ]
-    fake.replies = [AIMessage("", tool_calls=batch), AIMessage("done")]
+    save_call = {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
+    fake.replies = [AIMessage("", tool_calls=[save_call]), AIMessage("done")]
     body = await create(client)
     body = (await answer(client, body["id"], "yes", body["interrupt_id"])).json()  # approve the plan
-    with pytest.raises(crash_once):
-        await answer(client, body["id"], "yes", body["interrupt_id"])  # approve the write; the crash kills the run
-    assert fake_tools == [("save", {"text": "x"})]
-    assert (await client.get(f"/workflows/{body['id']}")).json()["status"] == "stopped"
+    body = (await answer(client, body["id"], "yes", body["interrupt_id"])).json()  # approve the write
+    assert (body["status"], body["error"]) == ("stopped", "database down")
+    assert ledger_tools.calls == [("save", {"text": "x"})]
 
-    r = await resume(client, body["id"])
-    assert r.status_code == 200
-    assert r.json()["status"] == "awaiting approval"
-    assert r.json()["pending"] == {"kind": "tool", "tool_calls": [{"name": "save", "args": {"text": "x"}}]}
-    assert fake_tools == [("save", {"text": "x"})]
+    body = (await resume(client, body["id"])).json()
+    assert body["status"] == "needs reconciliation"
+    assert body["pending"] == {"kind": "reconcile", "calls": [{"tool": "save", "args": {"text": "x"}}]}
+    listed = (await client.get("/workflows")).json()[0]["status"]
+    assert listed == "needs reconciliation"
+    assert (await resume(client, body["id"])).status_code == 409
+
+    body = (await answer(client, body["id"], "skip", body["interrupt_id"])).json()
+    assert body["status"] == "completed" and body["results"] == ["done"]
+    assert ledger_tools.calls == [("save", {"text": "x"})]

@@ -8,7 +8,7 @@ from langgraph.types import Command
 from psycopg import OperationalError
 
 from autoflow.db import SchemaOutOfDate, add_workflow, close_db, init_db, list_workflows
-from autoflow.graph import config_for, graph, prepare_resume, workflow_status
+from autoflow.graph import config_for, graph, workflow_status
 from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
 from autoflow.state import WorkflowState
 
@@ -38,6 +38,11 @@ async def ask(prompt: str) -> str:
 
 
 def show_pending(pending: dict) -> str:
+    if pending["kind"] == "reconcile":
+        print("\nThese actions may or may not have run; the workflow can't tell:")
+        for call in pending["calls"]:
+            print(f"  {call['tool']}({json.dumps(call['args'])})")
+        return "\nWhat happened? (retry / skip / done <what the result was>)\n> "
     if pending["kind"] == "tool":
         print("\nThe workflow wants to run:")
         for call in pending["tool_calls"]:
@@ -65,7 +70,6 @@ async def drive(workflow_id: str, request: str | None = None):
             # A stopped-looking workflow may still be running in another terminal or the API; only the user can tell.
             prompt = "\nThis workflow stopped. Resume it? Say no if it may still be running elsewhere. (yes / no)\n> "
             if (await ask(prompt)).strip().lower() in ("yes", "y"):
-                await prepare_resume(graph, config)
                 await graph.ainvoke(None, config)
         snapshot = await graph.aget_state(config)
         while snapshot.interrupts:
@@ -84,7 +88,7 @@ async def drive(workflow_id: str, request: str | None = None):
 
     snapshot = await graph.aget_state(config)
     status = workflow_status(snapshot)
-    if status == "awaiting approval":
+    if status in ("awaiting approval", "needs reconciliation"):
         print(f"\nSaved. Continue with: uv run python main.py open {workflow_id}")
     elif status == "completed":
         for step, output in zip(snapshot.values["plan"], snapshot.values["results"]):
@@ -109,7 +113,7 @@ async def history():
         print("No workflows yet.")
     for w in workflows:
         status = workflow_status(await graph.aget_state(config_for(w.id)))
-        print(f"{w.id}  {w.created_at:%Y-%m-%d %H:%M}  {status:<17}  {w.request[:60]}")
+        print(f"{w.id}  {w.created_at:%Y-%m-%d %H:%M}  {status:<20}  {w.request[:60]}")
 
 
 async def open_workflow(workflow_id: str):

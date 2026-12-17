@@ -5,8 +5,12 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from autoflow.graph import builder, config_for, prepare_resume, workflow_status
+from autoflow import execution, ledger
+from autoflow.db import ToolExecution, engine
+from autoflow.graph import builder, config_for, workflow_status
 from autoflow.nodes import is_transient
 from autoflow.state import WorkflowState
 
@@ -205,36 +209,26 @@ async def stop_in_tool_batch(fake, graph, crash, batch):
     return config
 
 
-async def test_resume_asks_again_before_rerunning_a_write_from_an_interrupted_batch(fake, fake_tools, crash_once, graph):
+async def test_crash_after_a_write_does_not_rerun_it_on_resume(fake, fake_tools, crash_once, graph):
     batch = [tc("save", {"text": "x"}, "1"), tc("crash", {}, "2")]
     config = await stop_in_tool_batch(fake, graph, crash_once, batch)
     assert workflow_status(await graph.aget_state(config)) == "stopped"
     assert fake_tools == [("save", {"text": "x"})]
-    await prepare_resume(graph, config)
-    result = await graph.ainvoke(None, config)
-    assert result["__interrupt__"][0].value == {"kind": "tool", "tool_calls": [{"name": "save", "args": {"text": "x"}}]}
+    await graph.ainvoke(None, config)
     assert fake_tools == [("save", {"text": "x"})]
-    await graph.ainvoke(Command(resume="no"), config)
-    assert fake_tools == [("save", {"text": "x"})]
+    save_row, crash_row = await ledger_rows(config)
+    assert (save_row.status, save_row.attempt) == (ledger.SUCCEEDED, 1)
+    assert (crash_row.status, crash_row.attempt) == (ledger.SUCCEEDED, 2)
+    assert [m.content for m in tool_messages(fake)] == ["saved", "ok"]
     assert workflow_status(await graph.aget_state(config)) == "completed"
 
 
-async def test_resume_reruns_an_interrupted_read_only_batch_without_asking(fake, fake_tools, crash_once, graph):
+async def test_read_only_batch_interrupted_midway_resumes_without_asking(fake, fake_tools, crash_once, graph):
     batch = [tc("lookup", {"q": "a"}, "1"), tc("crash", {}, "2")]
     config = await stop_in_tool_batch(fake, graph, crash_once, batch)
-    await prepare_resume(graph, config)
     assert (await graph.aget_state(config)).next == ("tools",)
     await graph.ainvoke(None, config)
     assert workflow_status(await graph.aget_state(config)) == "completed"
-
-
-async def test_prepare_resume_leaves_other_stops_alone(fake, graph):
-    config, _ = await start(graph, "do x")
-    fake.fail_on_step = RuntimeError
-    with pytest.raises(RuntimeError):
-        await graph.ainvoke(Command(resume="yes"), config)
-    await prepare_resume(graph, config)
-    assert (await graph.aget_state(config)).next == ("execute",)
 
 
 def tc(name: str, args: dict, id: str) -> dict:
@@ -312,7 +306,7 @@ async def test_failing_tool_becomes_error_message(fake, fake_tools, graph):
     fake.replies = [calls(tc("boom", {}, "1")), AIMessage("done anyway")]
     config, _ = await approved(graph)
     [error] = tool_messages(fake)
-    assert error.content == "Tool failed: connection lost" and error.status == "error"
+    assert error.content == "Tool failed: RuntimeError: connection lost" and error.status == "error"
     assert workflow_status(await graph.aget_state(config)) == "completed"
 
 
@@ -346,3 +340,155 @@ async def test_planner_prompt_lists_tools(fake, fake_tools, graph):
     await start(graph, "do x")
     assert "- lookup: Look something up." in fake.plan_prompts[0]
     assert "- save: Save text." in fake.plan_prompts[0]
+
+
+def thread_of(config: RunnableConfig) -> str:
+    return config.get("configurable", {})["thread_id"]
+
+
+async def ledger_rows(config: RunnableConfig) -> list[ToolExecution]:
+    async with AsyncSession(engine) as session:
+        rows = await session.scalars(
+            select(ToolExecution).where(ToolExecution.workflow_id == thread_of(config)).order_by(ToolExecution.id)
+        )
+        return list(rows)
+
+
+@pytest.fixture
+def quick_timeout(monkeypatch):
+    monkeypatch.setattr(execution, "TOOL_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(execution, "BACKOFF_BASE", 0.001)
+
+
+async def left_unknown(fake, graph):
+    # The save runs, then recording its success fails; the resume finds the row still `started`.
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("save", {"text": "x"}, "1")), AIMessage("step done")]
+    config, _ = await approved(graph)
+    with pytest.raises(RuntimeError, match="database down"):
+        await graph.ainvoke(Command(resume="yes"), config)
+    assert workflow_status(await graph.aget_state(config)) == "stopped"
+    result = await graph.ainvoke(None, config)
+    return config, result
+
+
+async def test_write_left_started_pauses_for_reconciliation_on_resume(fake, ledger_tools, finish_fails_once, graph):
+    config, result = await left_unknown(fake, graph)
+    assert result["__interrupt__"][0].value == {"kind": "reconcile", "calls": [{"tool": "save", "args": {"text": "x"}}]}
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "needs reconciliation"
+    assert snapshot.values["outcome"] == "needs_reconciliation"
+    assert snapshot.values["error"] == "save may or may not have run"
+    assert ledger_tools.calls == [("save", {"text": "x"})]
+    [row] = await ledger_rows(config)
+    assert row.status == ledger.OUTCOME_UNKNOWN
+
+
+async def test_reconcile_done_uses_the_given_result_and_never_calls_the_tool(fake, ledger_tools, finish_fails_once, graph):
+    config, _ = await left_unknown(fake, graph)
+    result = await graph.ainvoke(Command(resume="Done saved as note 7"), config)
+    assert "saved as note 7" in fake.step_prompts[-1]
+    assert ledger_tools.calls == [("save", {"text": "x"})]
+    assert result["results"] == ["step done"]
+    assert (result["outcome"], result["error"]) == ("", "")
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "completed"
+    [row] = await ledger_rows(config)
+    assert (row.status, row.result) == (ledger.SUCCEEDED, "saved as note 7")
+
+
+async def test_reconcile_skip_tells_the_llm_it_was_not_done(fake, ledger_tools, finish_fails_once, graph):
+    config, _ = await left_unknown(fake, graph)
+    await graph.ainvoke(Command(resume="skip"), config)
+    [message] = tool_messages(fake)
+    assert message.status == "error" and "not done" in str(message.content)
+    assert ledger_tools.calls == [("save", {"text": "x"})]
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+    [row] = await ledger_rows(config)
+    assert row.status == ledger.SKIPPED
+
+
+async def test_reconcile_retry_runs_the_write_once_more(fake, ledger_tools, finish_fails_once, graph):
+    config, _ = await left_unknown(fake, graph)
+    await graph.ainvoke(Command(resume="retry"), config)
+    assert ledger_tools.calls == [("save", {"text": "x"}), ("save", {"text": "x"})]
+    assert [m.content for m in tool_messages(fake)] == ["saved"]
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+    [row] = await ledger_rows(config)
+    assert (row.status, row.attempt) == (ledger.SUCCEEDED, 2)
+
+
+async def test_reconcile_asks_again_on_a_bad_answer(fake, ledger_tools, finish_fails_once, graph):
+    config, _ = await left_unknown(fake, graph)
+    for bad in ("maybe", "done", "done   "):
+        result = await graph.ainvoke(Command(resume=bad), config)
+        assert result["__interrupt__"][0].value["kind"] == "reconcile"
+        assert workflow_status(await graph.aget_state(config)) == "needs reconciliation"
+        assert ledger_tools.calls == [("save", {"text": "x"})]
+        [row] = await ledger_rows(config)
+        assert row.status == ledger.OUTCOME_UNKNOWN
+    await graph.ainvoke(Command(resume="SKIP"), config)
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def test_timeout_after_write_stops_for_reconciliation(fake, ledger_tools, quick_timeout, graph):
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("slow_save", {"text": "x"}, "1")), AIMessage("step done")]
+    config, _ = await approved(graph)
+    result = await graph.ainvoke(Command(resume="yes"), config)
+    assert result["__interrupt__"][0].value == {
+        "kind": "reconcile", "calls": [{"tool": "slow_save", "args": {"text": "x"}}]
+    }
+    assert workflow_status(await graph.aget_state(config)) == "needs reconciliation"
+    assert ledger_tools.invocations["slow_save"] == 1
+    assert ledger_tools.calls == [("slow_save", {"text": "x"})]
+
+
+async def test_idempotent_write_that_times_out_is_retried_and_saved_once(fake, ledger_tools, quick_timeout, graph):
+    ledger_tools.slow_first = True
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("save_once", {"text": "x"}, "1")), AIMessage("step done")]
+    config, _ = await approved(graph)
+    await graph.ainvoke(Command(resume="yes"), config)
+    assert ledger_tools.calls == [("save_once", {"text": "x"})]
+    assert ledger_tools.invocations["save_once"] == 2
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def test_two_identical_calls_in_one_batch_both_run(fake, ledger_tools, graph):
+    fake.steps = ["save it twice"]
+    fake.replies = [calls(tc("save", {"text": "x"}, "1"), tc("save", {"text": "x"}, "2")), AIMessage("step done")]
+    config, _ = await approved(graph)
+    await graph.ainvoke(Command(resume="yes"), config)
+    assert ledger_tools.calls == [("save", {"text": "x"}), ("save", {"text": "x"})]
+    assert len({r.idempotency_key for r in await ledger_rows(config)}) == 2
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def test_empty_provider_call_ids_still_get_distinct_keys(fake, ledger_tools, graph):
+    fake.steps = ["look twice"]
+    fake.replies = [calls(tc("lookup", {"q": "a"}, ""), tc("lookup", {"q": "a"}, "")), AIMessage("step done")]
+    config, _ = await approved(graph)
+    assert ledger_tools.invocations["lookup"] == 2
+    assert len({r.idempotency_key for r in await ledger_rows(config)}) == 2
+    ids = [m.tool_call_id for m in tool_messages(fake)]
+    assert all(ids) and len(set(ids)) == 2
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def test_reconcile_with_empty_call_ids_still_runs_the_retry(fake, ledger_tools, quick_timeout, graph):
+    fake.steps = ["save twice"]
+    fake.replies = [calls(tc("save", {"text": "a"}, ""), tc("slow_save", {"text": "b"}, "")), AIMessage("step done")]
+    config, _ = await approved(graph)
+    await graph.ainvoke(Command(resume="yes"), config)
+    assert workflow_status(await graph.aget_state(config)) == "needs reconciliation"
+    result = await graph.ainvoke(Command(resume="retry"), config)
+    assert ledger_tools.invocations["slow_save"] == 2
+    assert result["__interrupt__"][0].value["kind"] == "reconcile"  # the retry timed out too
+    await graph.ainvoke(Command(resume="done saved as b"), config)
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+    assert len({r.idempotency_key for r in await ledger_rows(config)}) == 2
+    messages = tool_messages(fake)
+    assert [m.content for m in messages] == ["saved", "saved as b"]
+    ids = [m.tool_call_id for m in messages]
+    assert all(ids) and len(set(ids)) == 2

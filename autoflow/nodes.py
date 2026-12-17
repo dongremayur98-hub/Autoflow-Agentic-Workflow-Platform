@@ -1,13 +1,17 @@
+from uuid import uuid4
+
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolCall, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import default_retry_on, interrupt  # pyright: ignore[reportPrivateImportUsage]  # documented API, just not re-exported
 
-from autoflow import mcp_client
+from autoflow import ledger, mcp_client
 from autoflow.config import llm
+from autoflow.execution import execute_call, stored_message
 from autoflow.prompts import EXECUTOR_PROMPT, FINISH_PROMPT, PLANNER_PROMPT, REVISION_PROMPT
 from autoflow.state import Plan, WorkflowState
-from autoflow.tools import find_tool, is_read_only
+from autoflow.tools import find_tool, is_read_only, is_safe_to_repeat
 
 MAX_TOOL_ROUNDS = 6
 
@@ -20,13 +24,15 @@ def last_ai_message(state: WorkflowState) -> AIMessage | None:
     return next((m for m in reversed(state.messages) if isinstance(m, AIMessage)), None)
 
 
-def unanswered_calls(messages: list) -> list[ToolCall]:
-    message = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
-    if message is None:
-        return []
-    after = messages[messages.index(message) + 1 :]
+def thread_id(config: RunnableConfig) -> str:
+    return config.get("configurable", {})["thread_id"]
+
+
+def unanswered_calls(state: WorkflowState, message: AIMessage) -> list[tuple[int, ToolCall]]:
+    after = state.messages[state.messages.index(message) + 1 :]
     answered = {m.tool_call_id for m in after if isinstance(m, ToolMessage)}
-    return [c for c in message.tool_calls if (c["id"] or "") not in answered]
+    # The position in the message, not the provider's call id (which can be empty), identifies a call in the ledger.
+    return [(i, c) for i, c in enumerate(message.tool_calls) if (c["id"] or "") not in answered]
 
 
 def needs_approval(call: ToolCall) -> bool:
@@ -80,6 +86,9 @@ async def execute_node(state: WorkflowState) -> dict:
         reply = await model.ainvoke(conversation)
 
     if isinstance(reply, AIMessage) and reply.tool_calls and not at_cap:
+        # Answers are matched to calls by id; an empty id would make every empty-id call look answered at once.
+        for call in reply.tool_calls:
+            call["id"] = call["id"] or f"call_{uuid4().hex}"
         return {"messages": new + [reply], "tool_rounds": state.tool_rounds + 1}
     return {
         "results": state.results + [reply.text],
@@ -103,20 +112,62 @@ def approve_tools_node(state: WorkflowState) -> dict:
     return {"messages": [ToolMessage(denied, tool_call_id=c["id"] or "", name=c["name"], status="error") for c in pending]}
 
 
-async def tools_node(state: WorkflowState) -> dict:
-    results = []
-    for call in unanswered_calls(state.messages):
-        call_id = call["id"] or ""
+async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
+    message = last_ai_message(state)
+    if message is None:
+        return {}
+    workflow_id = thread_id(config)
+    done = []
+    for index, call in unanswered_calls(state, message):
         tool = find_tool(call["name"])
         if tool is None:
-            results.append(ToolMessage(f"Unknown tool: {call['name']}", tool_call_id=call_id, status="error"))
+            done.append(ToolMessage(f"Unknown tool: {call['name']}", tool_call_id=call["id"] or "", status="error"))
             continue
-        try:
-            results.append(await tool.ainvoke(call))
-        except Exception as e:
-            # A crashed tool or dropped server is reported to the LLM instead of stopping the workflow.
-            results.append(ToolMessage(f"Tool failed: {e}", tool_call_id=call_id, name=call["name"], status="error"))
-    return {"messages": results}
+        key = ledger.idempotency_key(workflow_id, message.id or "", index)
+        row, created = await ledger.begin(
+            key, workflow_id, len(state.results), call["name"], call["args"], write=not is_read_only(tool)
+        )
+        safe = is_safe_to_repeat(tool)
+        action = ledger.next_action(row, created, safe)
+        if action == "reuse":
+            done.append(stored_message(row, call))
+            continue
+        if action == "reconcile":
+            error = row.error or "The run stopped before the result was recorded."
+            await ledger.finish(key, ledger.OUTCOME_UNKNOWN, error=error)
+        else:
+            if not created:
+                await ledger.restart(key)
+            result = await execute_call(tool, call, key, safe)
+            if result.status != ledger.OUTCOME_UNKNOWN:
+                done.append(result.message)
+                continue
+        # Calls after this one wait: the human's answer may change what the LLM should do next.
+        return {"messages": done, "outcome": "needs_reconciliation", "error": f"{call['name']} may or may not have run"}
+    return {"messages": done}
+
+
+def reconcile_answer(answer: str) -> tuple[str, str] | None:
+    word, _, text = answer.strip().partition(" ")
+    decision, text = word.lower(), text.strip()
+    if decision in ("retry", "skip") or (decision == "done" and text):
+        return decision, text
+    return None
+
+
+async def reconcile_node(state: WorkflowState, config: RunnableConfig) -> dict:
+    rows = await ledger.unknown_for(thread_id(config))
+    if not rows:
+        return {"outcome": "", "error": ""}
+    calls = [{"tool": r.tool_name, "args": r.args} for r in rows]
+    # Each interrupt() gets the next answer when the node re-runs, so a bad answer just asks again.
+    parsed = None
+    while parsed is None:
+        parsed = reconcile_answer(str(interrupt({"kind": "reconcile", "calls": calls})))
+    decision, text = parsed
+    for row in rows:
+        await ledger.resolve(row.idempotency_key, decision, text)
+    return {"outcome": "", "error": ""}
 
 
 def route_after_plan_approval(state: WorkflowState) -> str:
@@ -125,6 +176,10 @@ def route_after_plan_approval(state: WorkflowState) -> str:
     if state.decision == "reject":
         return END
     return "execute" if state.plan else END
+
+
+def route_after_tools(state: WorkflowState) -> str:
+    return "reconcile" if state.outcome == "needs_reconciliation" else "execute"
 
 
 def route_after_execute(state: WorkflowState) -> str:
