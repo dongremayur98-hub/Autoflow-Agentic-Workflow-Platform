@@ -151,6 +151,11 @@ async def add_workflow(workflow_id: str, request: str, owner_actor_id: int | Non
         await session.commit()
 
 
+async def get_workflow(workflow_id: str) -> Workflow | None:
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        return await session.get(Workflow, workflow_id)
+
+
 async def list_workflows(limit: int = 20, owner_actor_id: int | None = None) -> list[Workflow]:
     query = select(Workflow).order_by(Workflow.created_at.desc()).limit(limit)
     if owner_actor_id is not None:
