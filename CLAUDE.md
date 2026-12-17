@@ -41,6 +41,7 @@ Built so far: config, state, prompts, nodes, graph, db, api, main.py, tests.
 - Endpoints are plain `def` (FastAPI runs them in a threadpool), so the sync graph is used as is. Requests block until the graph pauses or ends; approving waits for every step.
 - Every workflow response is `WorkflowOut` (id, request, status, plan, results, error). An LLM error returns 200 with status `stopped` and `error` set, not a 500.
 - The lifespan calls `init_db()` at startup and `pool.close()` at shutdown. Interactive docs: `/docs`.
+- While a request is executing a workflow, the API reports status `running` (an in-process `running` set). A `threading.Lock` makes "check awaiting approval, then mark running" atomic, so a double-clicked answer gets 409 instead of running the plan twice. This only holds for a single uvicorn worker; multiple workers would need a Postgres advisory lock.
 
 ## Testing
 - Tests swap the model with the `fake` fixture from `tests/conftest.py`; they never call a real LLM.

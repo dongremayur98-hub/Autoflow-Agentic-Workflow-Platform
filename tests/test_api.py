@@ -1,3 +1,6 @@
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -93,3 +96,37 @@ def test_list_newest_first_with_status(fake):
     client.post(f"/workflows/{first}/answer", json={"answer": "yes"})
     rows = client.get("/workflows").json()
     assert [(w["id"], w["status"]) for w in rows] == [(second, "awaiting approval"), (first, "completed")]
+
+
+def approve_and_hold(wid, fake, monkeypatch) -> tuple[Future, threading.Event]:
+    started, release = threading.Event(), threading.Event()
+    real_invoke = fake.invoke
+
+    def slow_invoke(prompt):
+        started.set()
+        release.wait(5)
+        return real_invoke(prompt)
+
+    monkeypatch.setattr(fake, "invoke", slow_invoke)
+    first = ThreadPoolExecutor(1).submit(client.post, f"/workflows/{wid}/answer", json={"answer": "yes"})
+    assert started.wait(5)
+    return first, release
+
+
+def test_second_answer_while_running_is_409(wid, fake, monkeypatch):
+    first, release = approve_and_hold(wid, fake, monkeypatch)
+    second = client.post(f"/workflows/{wid}/answer", json={"answer": "yes"})
+    release.set()
+    assert second.status_code == 409
+    assert second.json() == {"detail": "Workflow is running, not awaiting approval"}
+    assert first.result().json()["status"] == "completed"
+    assert len(fake.step_prompts) == 2
+
+
+def test_running_workflow_reads_as_running(wid, fake, monkeypatch):
+    first, release = approve_and_hold(wid, fake, monkeypatch)
+    one = client.get(f"/workflows/{wid}").json()["status"]
+    listed = client.get("/workflows").json()[0]["status"]
+    release.set()
+    assert (one, listed) == ("running", "running")
+    assert first.result().json()["status"] == "completed"

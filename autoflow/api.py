@@ -1,10 +1,11 @@
 from contextlib import asynccontextmanager
 from datetime import datetime
+from threading import Lock
 from typing import Annotated
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
-from langgraph.types import Command
+from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, StringConstraints
 
 from autoflow.db import add_workflow, init_db, list_workflows, pool
@@ -47,13 +48,21 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Autoflow", lifespan=lifespan)
 
+# Ids executing in this process; the lock makes "check status, then mark running" one step.
+running: set[str] = set()
+running_lock = Lock()
+
+
+def status_of(workflow_id: str, snapshot: StateSnapshot) -> str:
+    return "running" if workflow_id in running else workflow_status(snapshot)
+
 
 def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOut:
     snapshot = graph.get_state(config_for(workflow_id))
     return WorkflowOut(
         id=workflow_id,
         request=snapshot.values.get("request", ""),
-        status=workflow_status(snapshot),
+        status=status_of(workflow_id, snapshot),
         plan=snapshot.values.get("plan", []),
         results=snapshot.values.get("results", []),
         error=error,
@@ -61,11 +70,15 @@ def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOut:
 
 
 def run(workflow_id: str, payload: WorkflowState | Command) -> WorkflowOut:
+    running.add(workflow_id)
+    error = None
     try:
         graph.invoke(payload, config_for(workflow_id))
     except Exception as e:
-        return workflow_out(workflow_id, error=str(e))
-    return workflow_out(workflow_id)
+        error = str(e)
+    finally:
+        running.discard(workflow_id)
+    return workflow_out(workflow_id, error)
 
 
 @app.post("/workflows", status_code=201)
@@ -81,7 +94,7 @@ def get_workflows() -> list[WorkflowSummary]:
         WorkflowSummary(
             id=w.id,
             request=w.request,
-            status=workflow_status(graph.get_state(config_for(w.id))),
+            status=status_of(w.id, graph.get_state(config_for(w.id))),
             created_at=w.created_at,
         )
         for w in list_workflows()
@@ -98,9 +111,11 @@ def get_workflow(workflow_id: str) -> WorkflowOut:
 
 @app.post("/workflows/{workflow_id}/answer")
 def answer_workflow(workflow_id: str, body: Answer) -> WorkflowOut:
-    status = workflow_out(workflow_id).status
-    if status == "not found":
-        raise HTTPException(404, "Workflow not found")
-    if status != "awaiting approval":
-        raise HTTPException(409, f"Workflow is {status}, not awaiting approval")
+    with running_lock:
+        status = workflow_out(workflow_id).status
+        if status == "not found":
+            raise HTTPException(404, "Workflow not found")
+        if status != "awaiting approval":
+            raise HTTPException(409, f"Workflow is {status}, not awaiting approval")
+        running.add(workflow_id)
     return run(workflow_id, Command(resume=body.answer))
