@@ -7,8 +7,12 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 import main
-from autoflow.db import SchemaOutOfDate
-from autoflow.graph import builder
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from autoflow import approvals, audit
+from autoflow.db import Approval, SchemaOutOfDate, engine
+from autoflow.graph import builder, config_for, workflow_status
 from autoflow.mcp_client import ToolServerError
 
 pytestmark = pytest.mark.anyio
@@ -41,7 +45,6 @@ async def test_ctrl_c_at_approval_says_saved(fake, monkeypatch, capsys):
     assert f"Saved. Continue with: uv run python main.py open {workflow_id}" in capsys.readouterr().out
 
 
-@pytest.mark.xfail(reason="approvals are decided through the approvals table; rewritten in Task 11", strict=False)
 async def test_ctrl_c_mid_execution_says_stopped(fake, monkeypatch, capsys):
     started = asyncio.Event()
 
@@ -61,7 +64,6 @@ async def test_ctrl_c_mid_execution_says_stopped(fake, monkeypatch, capsys):
     assert "Saved." not in out
 
 
-@pytest.mark.xfail(reason="approvals are decided through the approvals table; rewritten in Task 11", strict=False)
 async def test_llm_error_mid_execution_reports_without_traceback(fake, monkeypatch, capsys):
     fake.fail_on_step = RuntimeError
     answers(monkeypatch, "yes")
@@ -73,13 +75,16 @@ async def test_llm_error_mid_execution_reports_without_traceback(fake, monkeypat
 
 async def test_stopped_workflow_prints_the_resume_command(fake, monkeypatch, capsys):
     fake.fail_on_step = RuntimeError
-    answers(monkeypatch, "yes")
+    prompts = answers(monkeypatch, "yes")
     workflow_id = uuid4().hex
     await main.drive(workflow_id, request="do x")
-    assert f"uv run python main.py open {workflow_id}" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert workflow_status(await main.graph.aget_state(config_for(workflow_id))) == "stopped"
+    assert len(prompts) == 1
+    assert f"Workflow stopped. Resume with: uv run python main.py open {workflow_id}" in out
+    assert "Saved." not in out
 
 
-@pytest.mark.xfail(reason="approvals are decided through the approvals table; rewritten in Task 11", strict=False)
 async def test_open_stopped_workflow_resumes_and_prints_results(fake, monkeypatch, capsys):
     fake.fail_on_step = RuntimeError
     answers(monkeypatch, "yes", "yes")  # approve the plan, then confirm the resume
@@ -95,18 +100,24 @@ async def test_open_stopped_workflow_resumes_and_prints_results(fake, monkeypatc
 
 async def test_declining_the_resume_prompt_leaves_the_workflow_stopped(fake, monkeypatch, capsys):
     fake.fail_on_step = RuntimeError
-    answers(monkeypatch, "yes", "no")
+    answers(monkeypatch, "yes")
     workflow_id = uuid4().hex
     await main.drive(workflow_id, request="do x")
     capsys.readouterr()
     fake.fail_on_step = None
     calls_before = len(fake.step_prompts)
+    prompts = answers(monkeypatch, "no")
     await main.open_workflow(workflow_id)
+    assert len(prompts) == 1 and "Resume it?" in prompts[0]
     assert len(fake.step_prompts) == calls_before
-    assert f"main.py open {workflow_id}" in capsys.readouterr().out
+    assert workflow_status(await main.graph.aget_state(config_for(workflow_id))) == "stopped"
+    assert f"Workflow stopped. Resume with: uv run python main.py open {workflow_id}" in capsys.readouterr().out
+    # Saying yes does resume it, so the prompt is what gates the run.
+    answers(monkeypatch, "yes")
+    await main.open_workflow(workflow_id)
+    assert len(fake.step_prompts) > calls_before
 
 
-@pytest.mark.xfail(reason="approvals are decided through the approvals table; rewritten in Task 11", strict=False)
 async def test_open_after_an_interrupted_write_asks_how_it_ended(fake, ledger_tools, finish_fails_once, monkeypatch, capsys):
     fake.steps = ["save it"]
     save_call = {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
@@ -153,7 +164,6 @@ async def test_open_completed_workflow_does_not_run_the_graph(fake, monkeypatch,
     assert runs == []
 
 
-@pytest.mark.xfail(reason="approvals are decided through the approvals table; rewritten in Task 11", strict=False)
 async def test_approve_prints_results(fake, monkeypatch, capsys):
     answers(monkeypatch, "yes")
     await main.drive(uuid4().hex, request="do x")
@@ -175,7 +185,6 @@ async def test_ask_passes_input_errors_through_even_if_the_loop_is_slow(monkeypa
         await asyncio.wait_for(task, 2)
 
 
-@pytest.mark.xfail(reason="approvals are decided through the approvals table; rewritten in Task 11", strict=False)
 async def test_tool_approval_is_shown_and_answered(fake, fake_tools, monkeypatch, capsys):
     fake.steps = ["save it"]
     save_call = {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
@@ -252,3 +261,81 @@ async def test_ctrl_c_at_first_prompt_still_closes_cleanly(monkeypatch, capsys):
     assert await task == 0
     assert cancelling_at_cleanup == [0]
     assert "Cancelled." in capsys.readouterr().out
+
+
+async def decision_row(workflow_id: str):
+    return await approvals.get(approvals.approval_id(workflow_id, approvals.PLAN, 0))
+
+
+async def test_cli_plan_approval_is_recorded_as_cli(fake, monkeypatch):
+    answers(monkeypatch, "yes")
+    workflow_id = uuid4().hex
+    await main.drive(workflow_id, request="do x")
+    rows = [a for a in [await decision_row(workflow_id)] if a]
+    assert rows and rows[0].status == approvals.APPROVED and rows[0].decided_by == "cli"
+    events = await audit.events("approval_decided", workflow_id)
+    assert [(e.actor, e.detail["decision"], e.detail["approval_id"]) for e in events] == [("cli", "approve", rows[0].id)]
+
+
+async def test_cli_plan_feedback_is_a_revision_and_not_audited(fake, monkeypatch):
+    answers(monkeypatch, "shorter please", KeyboardInterrupt)
+    workflow_id = uuid4().hex
+    await main.drive(workflow_id, request="do x")
+    row = await decision_row(workflow_id)
+    assert row and row.status == approvals.REVISED and row.feedback == "shorter please"
+    events = await audit.events("approval_decided", workflow_id)
+    assert [e.detail["decision"] for e in events] == ["revise"]
+    assert "shorter please" not in str(events[0].detail)
+
+
+async def test_cli_denied_tool_passes_the_reason_to_the_llm(fake, fake_tools, monkeypatch, capsys):
+    fake.steps = ["save it"]
+    save_call = {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
+    fake.replies = [AIMessage("", tool_calls=[save_call]), AIMessage("not saved")]
+    answers(monkeypatch, "yes", "too risky")
+    workflow_id = uuid4().hex
+    await main.drive(workflow_id, request="do x")
+    assert "## save it\nnot saved" in capsys.readouterr().out
+    rows = [a for a in await all_approvals(workflow_id) if a.kind == approvals.TOOL_BATCH]
+    assert len(rows) == 1 and rows[0].status == approvals.REJECTED
+    assert rows[0].feedback == "too risky" and rows[0].decided_by == "cli"
+    second_prompt = fake.step_prompts[-1]
+    assert "too risky" in str(second_prompt)
+
+
+async def all_approvals(workflow_id: str):
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        return list((await session.scalars(select(Approval).where(Approval.workflow_id == workflow_id))).all())
+
+
+async def test_cli_resumes_an_already_decided_approval_without_asking(fake, monkeypatch, capsys):
+    answers(monkeypatch, KeyboardInterrupt)
+    workflow_id = uuid4().hex
+    await main.drive(workflow_id, request="do x")
+    pending = (await main.graph.aget_state(config_for(workflow_id))).interrupts[0].value
+    await approvals.decide(pending["approval_id"], workflow_id, "approve", pending["payload_hash"], "someone")
+
+    async def no_asking(prompt):
+        raise AssertionError("must not ask")
+
+    monkeypatch.setattr(main, "ask", no_asking)
+    await main.drive(workflow_id)
+    assert "## research the market\nresult 1" in capsys.readouterr().out
+
+
+async def test_cli_expired_approval_is_denied_and_reported(fake, monkeypatch, capsys):
+    answers(monkeypatch, KeyboardInterrupt)
+    workflow_id = uuid4().hex
+    await main.drive(workflow_id, request="do x")
+    approval_id = approvals.approval_id(workflow_id, approvals.PLAN, 0)
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE approvals SET expires_at = now() - interval '1 second' WHERE id = :id"), {"id": approval_id})
+    prompts = answers(monkeypatch, "yes")
+    await main.drive(workflow_id)
+    out = capsys.readouterr().out
+    assert len(prompts) == 1
+    assert "That approval can't be decided: expired" in out
+    row = await approvals.get(approval_id)
+    assert row and row.status == approvals.EXPIRED
+    assert workflow_status(await main.graph.aget_state(config_for(workflow_id))) == "rejected"
+    assert await audit.events("approval_decided", workflow_id) == []

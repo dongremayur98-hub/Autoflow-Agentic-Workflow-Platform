@@ -7,6 +7,7 @@ from uuid import uuid4
 from langgraph.types import Command
 from psycopg import OperationalError
 
+from autoflow import approvals, audit
 from autoflow.db import SchemaOutOfDate, add_workflow, close_db, init_db, list_workflows
 from autoflow.graph import config_for, graph, run_graph, workflow_status
 from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
@@ -61,6 +62,40 @@ def uncancel():
         task.uncancel()
 
 
+async def decide_pending(workflow_id: str, pending: dict) -> str:
+    row = await approvals.get(pending["approval_id"])
+    if row is None:
+        print("That approval no longer exists.")
+        return "stop"
+    # Decided or expired earlier: the node reads the row, so just wake it.
+    if row.status != approvals.PENDING:
+        return "resume"
+    prompt = show_pending(pending)
+    answer = ""
+    while not answer:
+        answer = (await ask(prompt)).strip()
+    feedback = ""
+    if answer.lower() in ("yes", "y"):
+        decision = "approve"
+    elif answer.lower() in ("no", "n"):
+        decision = "reject"
+    else:
+        decision = "revise" if pending["kind"] == "plan" else "reject"
+        feedback = answer
+    try:
+        await approvals.decide(pending["approval_id"], workflow_id, decision, pending["payload_hash"], "cli", feedback)
+    except approvals.ApprovalConflict as e:
+        print(f"That approval can't be decided: {e.reason}")
+        return "again"
+    except approvals.ApprovalNotFound:
+        print("That approval no longer exists.")
+        return "stop"
+    await audit.record(
+        "approval_decided", workflow_id=workflow_id, actor="cli", approval_id=pending["approval_id"], decision=decision
+    )
+    return "resume"
+
+
 async def drive(workflow_id: str, request: str | None = None):
     config = config_for(workflow_id)
     try:
@@ -73,11 +108,18 @@ async def drive(workflow_id: str, request: str | None = None):
                 await run_graph(graph, None, config)
         snapshot = await graph.aget_state(config)
         while snapshot.interrupts:
-            prompt = show_pending(snapshot.interrupts[0].value)
-            answer = ""
-            while not answer:
-                answer = (await ask(prompt)).strip()
-            await run_graph(graph, Command(resume=answer), config)
+            pending = snapshot.interrupts[0].value
+            if pending["kind"] == "reconcile":
+                answer = ""
+                while not answer:
+                    answer = (await ask(show_pending(pending))).strip()
+                await run_graph(graph, Command(resume=answer), config)
+            else:
+                outcome = await decide_pending(workflow_id, pending)
+                if outcome == "stop":
+                    break
+                if outcome == "resume":
+                    await run_graph(graph, Command(resume="decided"), config)
             snapshot = await graph.aget_state(config)
     except (KeyboardInterrupt, EOFError):
         pass
