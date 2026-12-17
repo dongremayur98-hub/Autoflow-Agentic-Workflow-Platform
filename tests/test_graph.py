@@ -3,12 +3,15 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, StateSnapshot
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from autoflow import execution, ledger
+import autoflow.mcp_client
+from autoflow import audit, execution, ledger
+from autoflow.policy import ArgRule, ToolPolicy
 from autoflow.db import ToolExecution, engine
 from autoflow.graph import builder, config_for, run_graph, workflow_status
 from autoflow.nodes import MAX_PLAN_STEPS, MAX_TOOL_ROUNDS, is_permanent, is_transient, tools_node
@@ -385,15 +388,42 @@ async def test_denied_write_tool_tells_llm_and_read_only_still_runs(fake, fake_t
     assert result["results"] == ["did not save"]
 
 
-async def test_unknown_tool_becomes_error_message(fake, fake_tools, graph):
+async def test_unknown_tool_is_refused_and_audited(fake, fake_tools, graph):
     fake.steps = ["x"]
     fake.replies = [calls(tc("nope", {}, "1")), AIMessage("done")]
     config, result = await approved(graph)
-    assert result["__interrupt__"][0].value["tool_calls"] == [{"name": "nope", "args": {}}]
-    result = await graph.ainvoke(Command(resume="yes"), config)
+    assert "__interrupt__" not in result
     [error] = tool_messages(fake)
     assert error.content == "Unknown tool: nope" and error.status == "error"
     assert result["results"] == ["done"]
+    [event] = await audit.events("tool_refused")
+    assert event.detail == {"reason": "unknown tool", "tool": "nope"}
+    async with AsyncSession(engine) as session:
+        assert (await session.scalars(select(ToolExecution))).all() == []
+
+
+async def test_refused_call_is_audited_without_running(fake, fake_tools, monkeypatch, graph):
+    ran = []
+
+    def fetch(url: str) -> str:
+        """Fetch."""
+        ran.append(url)
+        return "page"
+
+    policy = ToolPolicy(klass="read", args={"url": ArgRule(schemes=("https",))})
+    tool = StructuredTool.from_function(fetch, metadata={"readOnlyHint": True, "policy": policy})
+    monkeypatch.setattr(autoflow.mcp_client, "tools", [tool])
+    fake.steps = ["x"]
+    fake.replies = [calls(tc("fetch", {"url": "http://secret.example/?token=abc"}, "1")), AIMessage("done")]
+    config, result = await approved(graph)
+    [error] = tool_messages(fake)
+    assert str(error.content).startswith("Refused: ") and error.status == "error"
+    assert ran == [] and result["results"] == ["done"]
+    [event] = await audit.events("tool_refused")
+    assert event.detail["tool"] == "fetch" and "scheme" in event.detail["reason"]
+    assert "args" not in event.detail and "token" not in str(event.detail)
+    async with AsyncSession(engine) as session:
+        assert (await session.scalars(select(ToolExecution))).all() == []
 
 
 async def test_failing_tool_becomes_error_message(fake, fake_tools, graph):

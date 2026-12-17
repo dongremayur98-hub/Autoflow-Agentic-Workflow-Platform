@@ -1,5 +1,12 @@
+import asyncio
+import ipaddress
+import socket
 from dataclasses import dataclass, field
 from typing import Literal, cast
+from urllib.parse import urlsplit
+
+from jsonschema import Draft202012Validator
+from langchain_core.tools import BaseTool
 
 from autoflow.config import TOOL_MAX_OUTPUT_BYTES
 
@@ -59,3 +66,60 @@ def parse_server_policy(raw: object) -> dict[str, ToolPolicy]:
     if not isinstance(tools, dict) or not tools:
         raise PolicyError("policy lists no tools")
     return {name: parse_tool_policy(name, entry) for name, entry in tools.items()}
+
+
+async def resolve(host: str) -> list[str]:
+    infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos]
+
+
+def is_private(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%")[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+    )
+
+
+async def check_url(arg: str, value: object, rule: ArgRule) -> str | None:
+    if not isinstance(value, str):
+        return f"{arg} must be a string"
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+    except ValueError:
+        return f"{arg} is not a valid URL"
+    if rule.schemes and parts.scheme not in rule.schemes:
+        return f"{arg} scheme {parts.scheme!r} is not allowed"
+    if "@" in parts.netloc:
+        return f"{arg} must not contain credentials"
+    if not host:
+        return f"{arg} has no host"
+    if not rule.block_private:
+        return None
+    try:
+        ipaddress.ip_address(host)
+        addresses = [host]
+    except ValueError:
+        try:
+            addresses = await resolve(host)
+        except OSError:
+            return f"{arg} host could not be resolved"
+    if not addresses or any(is_private(a) for a in addresses):
+        return f"{arg} points to a private or reserved address"
+    return None
+
+
+async def check_call(tool: BaseTool, args: dict) -> str | None:
+    if isinstance(tool.args_schema, dict):
+        error = next(iter(Draft202012Validator(tool.args_schema).iter_errors(args)), None)
+        if error is not None:
+            return f"Invalid arguments: {error.message}"
+    policy = (tool.metadata or {}).get("policy")
+    if policy is None:
+        return None
+    for arg, rule in policy.args.items():
+        if arg in args and (reason := await check_url(arg, args[arg], rule)):
+            return reason
+    return None

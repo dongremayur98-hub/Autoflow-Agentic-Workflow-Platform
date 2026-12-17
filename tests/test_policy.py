@@ -1,6 +1,9 @@
 import pytest
 
-from autoflow.policy import PolicyError, parse_server_policy
+from langchain_core.tools import StructuredTool
+
+import autoflow.policy
+from autoflow.policy import ArgRule, PolicyError, ToolPolicy, check_call, parse_server_policy
 
 
 def test_parse_minimal_policy():
@@ -37,3 +40,82 @@ def test_unknown_key_is_an_error():
 def test_empty_tools_is_an_error():
     with pytest.raises(PolicyError, match="no tools"):
         parse_server_policy({"tools": {}})
+
+
+SCHEMA = {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
+
+
+def fetch_tool() -> StructuredTool:
+    async def run(**kwargs) -> str:
+        return ""
+
+    policy = ToolPolicy(klass="read", args={"url": ArgRule(schemes=("https",), block_private=True)})
+    return StructuredTool(name="fetch", description="d", args_schema=SCHEMA, coroutine=run, metadata={"policy": policy})
+
+
+def resolving(monkeypatch, addresses):
+    async def resolve(host):
+        if isinstance(addresses, Exception):
+            raise addresses
+        return addresses
+
+    monkeypatch.setattr(autoflow.policy, "resolve", resolve)
+
+
+@pytest.mark.anyio
+async def test_missing_required_arg_is_refused():
+    assert "Invalid arguments" in (await check_call(fetch_tool(), {}) or "")
+
+
+@pytest.mark.anyio
+async def test_wrong_type_is_refused():
+    assert "Invalid arguments" in (await check_call(fetch_tool(), {"url": 5}) or "")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com/",
+        "file:///etc/passwd",
+        "https://127.0.0.1/",
+        "https://169.254.169.254/latest/",
+        "https://[::1]/",
+        "https://[::ffff:127.0.0.1]/",
+        "https://user@example.com/",
+        "https:///nohost",
+    ],
+)
+async def test_bad_urls_are_refused(monkeypatch, url):
+    resolving(monkeypatch, ["93.184.216.34"])
+    assert await check_call(fetch_tool(), {"url": url})
+
+
+@pytest.mark.anyio
+async def test_http_scheme_is_refused(monkeypatch):
+    resolving(monkeypatch, ["93.184.216.34"])
+    assert "scheme" in (await check_call(fetch_tool(), {"url": "http://example.com/"}) or "")
+
+
+@pytest.mark.anyio
+async def test_hostname_resolving_to_private_is_refused(monkeypatch):
+    resolving(monkeypatch, ["10.0.0.5"])
+    assert await check_call(fetch_tool(), {"url": "https://internal.example/"})
+
+
+@pytest.mark.anyio
+async def test_one_private_answer_among_public_is_refused(monkeypatch):
+    resolving(monkeypatch, ["93.184.216.34", "10.0.0.5"])
+    assert await check_call(fetch_tool(), {"url": "https://example.com/"})
+
+
+@pytest.mark.anyio
+async def test_public_https_is_allowed(monkeypatch):
+    resolving(monkeypatch, ["93.184.216.34"])
+    assert await check_call(fetch_tool(), {"url": "https://example.com/"}) is None
+
+
+@pytest.mark.anyio
+async def test_unresolvable_host_is_refused(monkeypatch):
+    resolving(monkeypatch, OSError("no such host"))
+    assert await check_call(fetch_tool(), {"url": "https://nope.invalid/"})

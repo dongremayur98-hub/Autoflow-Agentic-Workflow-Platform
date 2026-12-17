@@ -6,9 +6,10 @@ from langgraph.graph import END
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import default_retry_on, interrupt  # pyright: ignore[reportPrivateImportUsage]  # documented API, just not re-exported
 
-from autoflow import ledger, mcp_client
+from autoflow import audit, ledger, mcp_client
 from autoflow.config import llm
 from autoflow.execution import execute_call, stored_message
+from autoflow.policy import check_call
 from autoflow.prompts import EXECUTOR_PROMPT, FINISH_PROMPT, MALFORMED_PROMPT, PLANNER_PROMPT, REVISION_PROMPT
 from autoflow.state import Plan, WorkflowState
 from autoflow.tools import find_tool, is_read_only, is_safe_to_repeat
@@ -38,7 +39,8 @@ def unanswered_calls(state: WorkflowState, message: AIMessage) -> list[tuple[int
 
 def needs_approval(call: ToolCall) -> bool:
     tool = find_tool(call["name"])
-    return tool is None or not is_read_only(tool)
+    # An unknown tool is refused in tools_node, so asking a human about it would only show them noise.
+    return tool is not None and not is_read_only(tool)
 
 
 MODEL_OUTPUT_ERRORS = ("tool_use_failed", "json_validate_failed")
@@ -178,7 +180,15 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
     for index, call in unanswered_calls(state, message):
         tool = find_tool(call["name"])
         if tool is None:
+            await audit.record("tool_refused", workflow_id=workflow_id, reason="unknown tool", tool=call["name"])
             done.append(ToolMessage(f"Unknown tool: {call['name']}", tool_call_id=call["id"] or "", status="error"))
+            continue
+        if reason := await check_call(tool, call["args"]):
+            # No args in the audit event: they may hold secrets.
+            await audit.record("tool_refused", workflow_id=workflow_id, reason=reason, tool=call["name"])
+            done.append(
+                ToolMessage(f"Refused: {reason}", tool_call_id=call["id"] or "", name=call["name"], status="error")
+            )
             continue
         if not message.id:
             raise ValueError("The AI message has no message id, so its tool calls can't be keyed in the ledger.")

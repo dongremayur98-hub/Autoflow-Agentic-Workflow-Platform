@@ -44,6 +44,11 @@ Built so far: everything in the layout above.
 - **Status** (`workflow_status`, checked in this order): not found (no state) / awaiting approval (pending interrupt) / needs reconciliation (pending interrupt of kind `reconcile`) / stopped (nodes still to run, no interrupt) / failed (`outcome == "failed"`) / rejected (`decision == "reject"`) / completed (`plan` non-empty and `len(results) == len(plan)`) / failed (anything else: a finished graph with missing results is a bug, never a success). `failed` is not resumable: `/resume` returns 409. `route_after_execute` ends on `failed` and goes back to `execute` while a step is in progress (`state.messages` non-empty).
 - The planner prompt lists the available tools. `config_for()` sets `recursion_limit=100`, because each tool round is two graph steps.
 
+## Call checks (phase 3, task 3)
+- `policy.check_call(tool, args)` runs in `tools_node` before the ledger: (1) validates args against `tool.args_schema` when it is a `dict` (MCP tools), (2) applies the tool policy's `ArgRule`s: https-only `schemes`, no userinfo, a host, and with `block_private` every resolved address (`policy.resolve`, patchable) must be public (IPv4-mapped IPv6 unwrapped; a resolution failure refuses). It returns a short reason or `None`.
+- A refused call becomes an error `ToolMessage("Refused: <reason>")` and an unknown tool `"Unknown tool: <name>"`; both write a `tool_refused` audit event (reason and tool, never args) and create no ledger row. `needs_approval` is false for an unknown tool, so it goes straight to `tools`.
+- Known limit: DNS rebinding and redirects. The check resolves once; `fetch` resolves again and follows redirects.
+
 ## Persistence (phase 2)
 - **Schema is Alembic-managed.** `init_db` no longer creates tables: `check_schema()` compares `alembic_version` with `head_revision()` and raises `SchemaOutOfDate` ("Run: uv run alembic upgrade head"); `main.run` prints it and returns 1. Add a table or column by editing the model in `db.py` and running `uv run alembic revision --autogenerate -m "..."`, then review the file. `0001_baseline` creates `workflows` only if missing, so databases made by the old `create_all` are adopted without `alembic stamp`.
 - `include_in_migrations` (in `db.py`) makes autogenerate ignore tables that aren't in `Base.metadata` (LangGraph's `checkpoint*`, `notes`). It lives in `db.py`, not `migrations/env.py`, because `env.py` runs migrations on import. `migrations/env.py` uses a sync engine on purpose: Alembic is a command-line tool, the one exception to "async everywhere".
@@ -123,7 +128,7 @@ Built so far: everything in the layout above.
 - Postgres (Homebrew): `brew services start|stop postgresql@16`; database `autoflow`; test database `autoflow_test` (`createdb autoflow_test` once)
 
 ## Dependencies
-- Runtime: alembic, langchain, langgraph, langchain-groq, pydantic, python-dotenv, sqlalchemy[asyncio], psycopg[binary,pool], langgraph-checkpoint-postgres, fastapi, uvicorn, mcp (1.x), langchain-mcp-adapters
+- Runtime: alembic, jsonschema, langchain, langgraph, langchain-groq, pydantic, python-dotenv, sqlalchemy[asyncio], psycopg[binary,pool], langgraph-checkpoint-postgres, fastapi, uvicorn, mcp (1.x), langchain-mcp-adapters
 - Dev: pytest, pyright (configured under `[tool.pyright]` in pyproject.toml to use `.venv`); httpx and anyio come in transitively
 
 ## Claude Code plugins (project scope, in `.claude/settings.json`)
