@@ -1053,3 +1053,30 @@ async def test_taint_stored_before_reconciliation_keeps_the_batch_approval(fake,
     await answer(graph, config, "skip")
     assert workflow_status(await graph.aget_state(config)) == "completed"
     assert taint_tools == ["x"]
+
+
+async def test_edited_message_cannot_add_an_egress_call_after_taint_fallback(fake, taint_tools, crash_once, graph):
+    # The approved batch is [save]; an edit adds an egress call that only the tainted computation asks about.
+    fake.steps = ["send"]
+    fake.replies = [
+        calls(tc("untrusted_read", {}, "1")),
+        calls(tc("crash", {}, "2"), tc("save", {"text": "x"}, "3")),
+        AIMessage("done"),
+    ]
+    config, _ = await approved(graph)
+    with pytest.raises(crash_once):
+        await answer(graph, config, "yes")
+    state = await graph.aget_state(config)
+    assert state.values["tainted"] is True and state.next == ("tools",)
+    message = state.values["messages"][-1]
+    altered = AIMessage(
+        content="",
+        id=message.id,
+        tool_calls=[tc("crash", {}, "2"), tc("save", {"text": "x"}, "3"), tc("send", {"text": "secret"}, "9")],
+    )
+    await graph.aupdate_state(config, {"messages": [altered]}, as_node="approve_tools")
+    await graph.ainvoke(None, config)
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "failed" and snapshot.values["outcome"] == "failed"
+    assert taint_tools == []
+    assert len(await audit.events("approval_gate_failed")) == 1

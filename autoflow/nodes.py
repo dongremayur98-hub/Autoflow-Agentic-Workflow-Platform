@@ -213,11 +213,14 @@ async def approve_tools_node(state: WorkflowState, config: RunnableConfig) -> di
     return done | {"messages": messages}
 
 
-async def batch_is_approved(workflow_id: str, message: AIMessage, tainted: bool) -> bool:
+async def batch_is_approved(workflow_id: str, message: AIMessage, tainted: bool, gated: list[ToolCall]) -> bool:
     # tools stores a batch's taint when it pauses for reconciliation, so routing may have asked with tainted=False.
     for asked_with in {tainted, False}:
         reasons = approval_reasons(message, asked_with)
-        if reasons and await approvals.is_approved(workflow_id, approvals.hash_payload(batch_payload(message, reasons))):
+        # An approval only counts if it covers every call that still needs one.
+        if not all(any(g is c for c, _ in reasons) for g in gated):
+            continue
+        if await approvals.is_approved(workflow_id, approvals.hash_payload(batch_payload(message, reasons))):
             return True
     return False
 
@@ -231,10 +234,9 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
     workflow_id = thread_id(config)
     pending = unanswered_calls(state, message)
     asked = [c for c, _ in approval_reasons(message, state.tainted)]
-    # Defence in depth: whatever the resume value or the checkpoint says, a call that needs approval runs only
-    # if an approvals row approved exactly this batch.
+    # Defence in depth: a gated call runs only if an approvals row approved exactly this batch.
     gated = [c for _, c in pending if any(c is a for a in asked)]
-    if gated and not await batch_is_approved(workflow_id, message, state.tainted):
+    if gated and not await batch_is_approved(workflow_id, message, state.tainted, gated):
         await audit.record("approval_gate_failed", workflow_id=workflow_id, tool=gated[0]["name"])
         return fail("Approval does not match the pending calls; nothing was run")
     done = []
