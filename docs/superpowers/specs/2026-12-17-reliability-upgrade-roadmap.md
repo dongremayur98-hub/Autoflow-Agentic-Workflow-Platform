@@ -220,3 +220,32 @@ Original options, kept for the record:
 
 ## 9. Verification (for this planning step)
 No code changed. Phase 2 starts with `uv run pytest -q` and `uv run pyright` to record the baseline, and each phase ends with the same two commands plus its acceptance tests.
+
+---
+
+## Carry-over from Phase 2 reviews (deferred findings, by phase)
+
+Phase 2 is merged (206 tests, pyright clean). These findings were reviewed and deliberately deferred:
+
+**Phase 3 (security and approvals)**
+- `"approval": "always"` servers still get the idempotency-key trust: a lying third-party server that declares `idempotency_key` gets automatic timeout retries and crash re-runs. Skip `hide_idempotency_key` for `always` servers or require an explicit per-server opt-in.
+- Ledger stores `args` and `result` unredacted and uncapped (spec 3.3 says redacted / capped): add `max_output_bytes` policy and redaction.
+- `mcp_client.idempotent` is keyed by bare tool name: use `tool_name_prefix=True`.
+- Notes server: `.one()` after a key conflict can race a delete; `create_all`/`ALTER` DDL on every start can race between two servers (advisory lock); the notes server should get its own DB role.
+- Provider error text can still leak through `api.run`'s `str(e)` once model-output 400s exhaust their retries (`failed_generation` body); return a sanitised error.
+- A reply with both valid `tool_calls` and `invalid_tool_calls` leaves the invalid ones unanswered (rare on Groq).
+- Lone UTF-16 surrogates in tool data can jam the ledger like NUL did; a broader sanitiser would close it.
+
+**Phase 4 (backend and database)**
+- `ledger.restart`/`finish` are unconditional: two concurrent resumes can both run a `retry_approved` write. Make `restart` a compare-and-set and add leases. Reads can also repeat until leases exist.
+- Add the FK `tool_executions.workflow_id -> workflows.id`, retention, tz-aware timestamps.
+- `/answer` 409 text names only one allowed status; `head_revision()` does blocking file I/O inside async `check_schema`; `run_graph`'s `graph` parameter shadows the module-level `graph`.
+
+**Phase 5 (observability and failure tests)**
+- Unsafe writes whose call raised after the request was sent (for example an `ExceptionGroup`) are recorded `failed_permanent`; they should be `outcome_unknown`. `classify` should unwrap groups with `mcp_client.first_error`.
+- `test_retry_delays_grow` patches `asyncio.sleep` process-wide; patch a reference inside `execution` instead.
+- A crash after `ledger.resolve` but before the reconcile checkpoint loses a later different human answer (the earlier answer stands).
+- `env.py` in Alembic calls `fileConfig`, which resets root logger handlers: matters for `caplog`.
+
+**Phase 6 (production readiness)**
+- Alembic imports `autoflow.config`, which builds the LLM at import (needs `LLM_MODEL` / `GROQ_API_KEY`): make config lazy before Docker/CI.
