@@ -6,8 +6,9 @@ from langgraph.graph import END
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import default_retry_on, interrupt  # pyright: ignore[reportPrivateImportUsage]  # documented API, just not re-exported
 
-from autoflow import audit, ledger, mcp_client
+from autoflow import approvals, audit, ledger, mcp_client
 from autoflow.config import llm
+from autoflow.db import Approval
 from autoflow.execution import execute_call, stored_message
 from autoflow.policy import check_call
 from autoflow.prompts import EXECUTOR_PROMPT, FINISH_PROMPT, MALFORMED_PROMPT, PLANNER_PROMPT, REVISION_PROMPT
@@ -55,6 +56,23 @@ def approval_reasons(message: AIMessage, tainted: bool) -> list[tuple[ToolCall, 
         # Calls run in order, so an untrusted result only taints the calls after it.
         tainted = tainted or is_untrusted(tool)
     return found
+
+
+def batch_payload(message: AIMessage, reasons: list[tuple[ToolCall, str]]) -> dict:
+    # The message id is hashed too, so approving one batch never covers a later batch with the same calls.
+    calls = [{"name": c["name"], "args": c["args"]} for c, _ in reasons]
+    return ledger.strip_nul({"message_id": message.id, "calls": calls})
+
+
+async def wait_for_decision(row: Approval, question: dict) -> Approval:
+    while row.status == approvals.PENDING:
+        # The resume value only wakes the node up: the decision is read from the row, which the API checked.
+        interrupt(question | {"approval_id": row.id, "payload_hash": row.payload_hash})
+        found = await approvals.get(row.id)
+        if found is None:
+            raise approvals.ApprovalNotFound(row.id)
+        row = found
+    return row
 
 
 MODEL_OUTPUT_ERRORS = ("tool_use_failed", "json_validate_failed")
@@ -114,14 +132,17 @@ async def plan_node(state: WorkflowState) -> dict:
     return {"plan": plan.steps, "results": [], "decision": "", "feedback": ""}
 
 
-def approve_plan_node(state: WorkflowState) -> dict:
-    # The node re-runs from the top on resume, so nothing with side effects goes before interrupt().
-    answer = str(interrupt({"kind": "plan", "request": state.request, "plan": state.plan})).strip()
-    if answer.lower() in ("yes", "y"):
-        return {"decision": "approve"}
-    if answer.lower() in ("no", "n"):
-        return {"decision": "reject"}
-    return {"decision": "revise", "feedback": answer}
+async def approve_plan_node(state: WorkflowState, config: RunnableConfig) -> dict:
+    # The node re-runs from the top on resume; request() is idempotent for a round, so it may come before interrupt().
+    payload = ledger.strip_nul({"request": state.request, "plan": state.plan})
+    row = await approvals.request(thread_id(config), approvals.PLAN, state.approval_round, payload)
+    row = await wait_for_decision(row, {"kind": "plan", "request": state.request, "plan": state.plan})
+    done = {"approval_round": state.approval_round + 1}
+    if row.status == approvals.APPROVED:
+        return done | {"decision": "approve"}
+    if row.status == approvals.REVISED:
+        return done | {"decision": "revise", "feedback": row.feedback}
+    return done | {"decision": "reject"}
 
 
 async def execute_node(state: WorkflowState) -> dict:
@@ -170,30 +191,55 @@ async def execute_node(state: WorkflowState) -> dict:
     }
 
 
-def approve_tools_node(state: WorkflowState) -> dict:
+async def approve_tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
     message = last_ai_message(state)
     asking = approval_reasons(message, state.tainted) if message else []
-    pending = [c for c, _ in asking]
-    calls = [{"name": c["name"], "args": c["args"], "why": why} for c, why in asking]
-    answer = str(interrupt({"kind": "tool", "tool_calls": calls})).strip()
-    if answer.lower() in ("yes", "y"):
+    if message is None or not asking:
         return {}
+    payload = batch_payload(message, asking)
+    row = await approvals.request(thread_id(config), approvals.TOOL_BATCH, state.approval_round, payload)
+    calls = [{"name": c["name"], "args": c["args"], "why": why} for c, why in asking]
+    row = await wait_for_decision(row, {"kind": "tool", "tool_calls": calls})
+    done = {"approval_round": state.approval_round + 1}
+    if row.status == approvals.APPROVED:
+        return done
+    answer = "approval expired" if row.status == approvals.EXPIRED else (row.feedback or "rejected")
     # Small models retry a denied call unless told not to, which would ask the user the same thing twice.
     denied = (
         f"Denied by the user: {answer}. Don't try this action again. "
         "Finish the step without it and say in your result that it wasn't done."
     )
-    return {"messages": [ToolMessage(denied, tool_call_id=c["id"] or "", name=c["name"], status="error") for c in pending]}
+    messages = [ToolMessage(denied, tool_call_id=c["id"] or "", name=c["name"], status="error") for c, _ in asking]
+    return done | {"messages": messages}
+
+
+async def batch_is_approved(workflow_id: str, message: AIMessage, tainted: bool) -> bool:
+    # tools stores a batch's taint when it pauses for reconciliation, so routing may have asked with tainted=False.
+    for asked_with in {tainted, False}:
+        reasons = approval_reasons(message, asked_with)
+        if reasons and await approvals.is_approved(workflow_id, approvals.hash_payload(batch_payload(message, reasons))):
+            return True
+    return False
 
 
 async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
     message = last_ai_message(state)
     if message is None:
         return {}
+    if not message.id:
+        raise ValueError("The AI message has no message id, so its tool calls can't be keyed in the ledger.")
     workflow_id = thread_id(config)
+    pending = unanswered_calls(state, message)
+    asked = [c for c, _ in approval_reasons(message, state.tainted)]
+    # Defence in depth: whatever the resume value or the checkpoint says, a call that needs approval runs only
+    # if an approvals row approved exactly this batch.
+    gated = [c for _, c in pending if any(c is a for a in asked)]
+    if gated and not await batch_is_approved(workflow_id, message, state.tainted):
+        await audit.record("approval_gate_failed", workflow_id=workflow_id, tool=gated[0]["name"])
+        return fail("Approval does not match the pending calls; nothing was run")
     done = []
     tainted = False
-    for index, call in unanswered_calls(state, message):
+    for index, call in pending:
         tool = find_tool(call["name"])
         if tool is None:
             await audit.record("tool_refused", workflow_id=workflow_id, reason="unknown tool", tool=call["name"])
@@ -206,8 +252,6 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
                 ToolMessage(f"Refused: {reason}", tool_call_id=call["id"] or "", name=call["name"], status="error")
             )
             continue
-        if not message.id:
-            raise ValueError("The AI message has no message id, so its tool calls can't be keyed in the ledger.")
         key = ledger.idempotency_key(workflow_id, message.id, index)
         row, created = await ledger.begin(
             key, workflow_id, len(state.results), call["name"], call["args"], write=not is_read_only(tool)
@@ -271,6 +315,8 @@ def route_after_plan_approval(state: WorkflowState) -> str:
 
 
 def route_after_tools(state: WorkflowState) -> str:
+    if state.outcome == "failed":
+        return END
     return "reconcile" if state.outcome == "needs_reconciliation" else "execute"
 
 

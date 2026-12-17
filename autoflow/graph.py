@@ -34,7 +34,7 @@ builder.add_conditional_edges("plan", route_after_plan, ["approve_plan", END])
 builder.add_conditional_edges("approve_plan", route_after_plan_approval, ["plan", "execute", END])
 builder.add_conditional_edges("execute", route_after_execute, ["approve_tools", "tools", "execute", END])
 builder.add_edge("approve_tools", "tools")
-builder.add_conditional_edges("tools", route_after_tools, ["execute", "reconcile"])
+builder.add_conditional_edges("tools", route_after_tools, ["execute", "reconcile", END])
 builder.add_edge("reconcile", "tools")
 
 graph = builder.compile()

@@ -4,7 +4,6 @@ import psycopg
 import pytest
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from langgraph.types import Command
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
@@ -13,6 +12,7 @@ from autoflow.config import DATABASE_URL
 from autoflow.db import add_workflow, engine, init_db, list_workflows, pool
 from autoflow.graph import builder, graph, workflow_status
 from autoflow.state import WorkflowState
+from tests.helpers import answer_pending
 
 pytestmark = pytest.mark.anyio
 
@@ -50,7 +50,7 @@ async def test_paused_workflow_survives_restart(fake):
     await graph.ainvoke(WorkflowState(request="do x"), config)
     restarted = builder.compile(checkpointer=AsyncPostgresSaver(pool))
     assert workflow_status(await restarted.aget_state(config)) == "awaiting approval"
-    result = await restarted.ainvoke(Command(resume="yes"), config)
+    result = await answer_pending(config, "yes", graph=restarted)
     assert result["results"] == ["result 1", "result 2"]
 
 
