@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from autoflow import execution, ledger
 from autoflow.db import ToolExecution, engine
-from autoflow.graph import builder, config_for, workflow_status
+from autoflow.graph import builder, config_for, run_graph, workflow_status
 from autoflow.nodes import MAX_PLAN_STEPS, MAX_TOOL_ROUNDS, is_permanent, is_transient
 from autoflow.prompts import MALFORMED_PROMPT
 from autoflow.state import WorkflowState
@@ -588,3 +588,22 @@ async def test_reconcile_with_empty_call_ids_still_runs_the_retry(fake, ledger_t
     assert [m.content for m in messages] == ["saved", "saved as b"]
     ids = [m.tool_call_id for m in messages]
     assert all(ids) and len(set(ids)) == 2
+
+
+async def test_run_graph_asks_for_synchronous_checkpoints():
+    class Stub:
+        async def ainvoke(self, payload, config, **kwargs):
+            self.kwargs = kwargs
+            return {}
+
+    stub = Stub()
+    await run_graph(stub, None, config_for("w1"))  # type: ignore[arg-type]
+    assert stub.kwargs == {"durability": "sync"}
+
+
+async def test_run_graph_runs_a_real_graph(fake, graph):
+    config = config_for(uuid4().hex)
+    paused = await run_graph(graph, WorkflowState(request="do x"), config)
+    assert paused["__interrupt__"][0].value["kind"] == "plan"
+    done = await run_graph(graph, Command(resume="yes"), config)
+    assert done["results"] == ["result 1", "result 2"]

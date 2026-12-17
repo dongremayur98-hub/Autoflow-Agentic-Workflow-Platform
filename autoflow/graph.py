@@ -1,6 +1,7 @@
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import RetryPolicy, StateSnapshot
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command, RetryPolicy, StateSnapshot
 
 from autoflow.nodes import (
     approve_plan_node,
@@ -42,6 +43,11 @@ graph = builder.compile()
 def config_for(workflow_id: str) -> RunnableConfig:
     # Tool loops add two graph steps per round; the default limit of 25 would cut long runs short.
     return {"configurable": {"thread_id": workflow_id}, "recursion_limit": 100}
+
+
+async def run_graph(graph: CompiledStateGraph, payload: WorkflowState | Command | None, config: RunnableConfig) -> dict:
+    # The default "async" durability writes the checkpoint in the background, so a crash can lose the last step.
+    return await graph.ainvoke(payload, config, durability="sync")
 
 
 def workflow_status(snapshot: StateSnapshot) -> str:
