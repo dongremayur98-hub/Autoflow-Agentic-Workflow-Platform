@@ -35,3 +35,36 @@ def test_read_or_delete_unknown_id_raises_tool_error():
         read_note(999)
     with pytest.raises(ToolError, match="No note with id 999"):
         delete_note(999)
+
+
+def count_notes() -> int:
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT count(*) FROM notes")).scalar_one()
+
+
+def test_same_key_saves_one_note():
+    first = save_note("t", "b", idempotency_key="k1")
+    again = save_note("t", "b", idempotency_key="k1")
+    assert again == first
+    assert count_notes() == 1
+    assert save_note("t", "b", idempotency_key="k2")["id"] != first["id"]
+    assert count_notes() == 2
+
+
+def test_no_key_always_saves_a_new_note():
+    assert save_note("t", "b")["id"] != save_note("t", "b")["id"]
+    assert count_notes() == 2
+
+
+def test_create_tables_upgrades_an_existing_notes_table():
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE notes DROP COLUMN idempotency_key"))
+    create_tables()
+    with engine.connect() as conn:
+        found = conn.execute(text(
+            "SELECT count(*) FROM information_schema.columns WHERE table_name = 'notes' AND column_name = 'idempotency_key'"
+        )).scalar_one()
+        index = conn.execute(text("SELECT count(*) FROM pg_indexes WHERE tablename = 'notes' AND indexname = 'notes_idempotency_key_idx'")).scalar_one()
+    assert found == 1
+    assert index == 1
+    assert save_note("t", "b", idempotency_key="k")["id"] == save_note("t", "b", idempotency_key="k")["id"]

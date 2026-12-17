@@ -5,7 +5,8 @@ from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from sqlalchemy import Text, create_engine, func, or_, select
+from sqlalchemy import Index, Text, create_engine, func, or_, select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 load_dotenv()
@@ -20,15 +21,21 @@ class Base(DeclarativeBase):
 
 class Note(Base):
     __tablename__ = "notes"
+    __table_args__ = (Index("notes_idempotency_key_idx", "idempotency_key", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     title: Mapped[str] = mapped_column(Text)
     body: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    idempotency_key: Mapped[str | None] = mapped_column(Text)
 
 
 def create_tables() -> None:
     Base.metadata.create_all(engine)
+    # create_all never alters an existing table, and this server doesn't use Alembic.
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE notes ADD COLUMN IF NOT EXISTS idempotency_key text"))
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS notes_idempotency_key_idx ON notes (idempotency_key)"))
 
 
 def get_note(session: Session, note_id: int) -> Note:
@@ -57,13 +64,26 @@ def read_note(note_id: int) -> dict:
 
 
 @mcp.tool()
-def save_note(title: str, body: str) -> dict:
+def save_note(title: str, body: str, idempotency_key: str | None = None) -> dict:
     """Save a new note and return its id."""
     with Session(engine) as session:
-        note = Note(title=title, body=body)
-        session.add(note)
+        if idempotency_key is None:
+            note = Note(title=title, body=body)
+            session.add(note)
+            session.commit()
+            return {"id": note.id}
+        stmt = (
+            insert(Note)
+            .values(title=title, body=body, idempotency_key=idempotency_key)
+            .on_conflict_do_nothing(index_elements=["idempotency_key"])
+            .returning(Note.id)
+        )
+        note_id = session.scalar(stmt)
+        if note_id is None:
+            # A retry or a racing duplicate already saved it; return that note.
+            note_id = session.scalars(select(Note.id).where(Note.idempotency_key == idempotency_key)).one()
         session.commit()
-        return {"id": note.id}
+        return {"id": note_id}
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
