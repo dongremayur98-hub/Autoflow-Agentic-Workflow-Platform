@@ -19,7 +19,8 @@ from autoflow.config import DATABASE_URL
 
 ROOT = Path(__file__).resolve().parent.parent
 
-engine = create_async_engine(DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1))
+# hide_parameters keeps tool args and results out of DB error strings, which reach the API's `error` field.
+engine = create_async_engine(DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1), hide_parameters=True)
 
 # PostgresSaver requires autocommit and dict rows; prepare_threshold=0 avoids prepared-statement clashes across pooled connections.
 pool: AsyncConnectionPool[AsyncConnection[DictRow]] = AsyncConnectionPool(

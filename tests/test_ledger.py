@@ -141,3 +141,45 @@ async def test_unknown_for_lists_oldest_first_for_one_workflow():
 def test_next_action_table(status, created, safe, expected):
     row = ToolExecution(status=status)
     assert ledger.next_action(row, created, safe) == expected
+
+
+async def test_begin_strips_nul_from_args_recursively():
+    args = {"te\x00xt": "a\x00b", "nested": [{"k": "\x00x"}, "y\x00"]}
+    row, _ = await ledger.begin("k1", "w1", 0, "save", args, True)
+    assert row.args == {"text": "ab", "nested": [{"k": "x"}, "y"]}
+    again, created = await ledger.begin("k1", "w1", 0, "save", args, True)
+    assert created is False
+    assert again.args_hash == row.args_hash
+
+
+async def test_finish_strips_nul_from_result_and_error():
+    await make()
+    await ledger.finish("k1", ledger.SUCCEEDED, result=[{"type": "text", "text": "a\x00b"}], error="bad\x00")
+    row = await reread("k1")
+    assert row is not None
+    assert row.result == [{"type": "text", "text": "ab"}]
+    assert row.error == "bad"
+    await ledger.finish("k1", ledger.SUCCEEDED, result="a\x00b")
+    row = await reread("k1")
+    assert row is not None
+    assert row.result == "ab"
+
+
+async def test_resolve_done_strips_nul_from_the_result():
+    await make()
+    await ledger.finish("k1", ledger.OUTCOME_UNKNOWN)
+    await ledger.resolve("k1", "done", "it\x00 worked")
+    row = await reread("k1")
+    assert row is not None
+    assert row.result == "it worked"
+
+
+async def test_begin_refuses_a_key_that_belongs_to_another_call():
+    await make()
+    with pytest.raises(ValueError, match="different call"):
+        await ledger.begin("k1", "w1", 0, "delete", {"text": "hi"}, True)
+    with pytest.raises(ValueError, match="different call"):
+        await ledger.begin("k1", "w1", 0, "save", {"text": "other"}, True)
+    row = await reread("k1")
+    assert row is not None
+    assert (row.tool_name, row.args) == ("save", {"text": "hi"})

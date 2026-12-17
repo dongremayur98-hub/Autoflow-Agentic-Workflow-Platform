@@ -41,17 +41,29 @@ def needs_approval(call: ToolCall) -> bool:
     return tool is None or not is_read_only(tool)
 
 
+MODEL_OUTPUT_ERRORS = ("tool_use_failed", "json_validate_failed")
+
+
+def is_model_output_error(exc: Exception) -> bool:
+    # Groq answers a malformed generation with HTTP 400 and body {"error": {"code": ...}}; other SDKs flatten it to {"code": ...}.
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    return isinstance(body, dict) and body.get("code") in MODEL_OUTPUT_ERRORS
+
+
 def is_transient(exc: Exception) -> bool:
     # LangGraph's default would also retry 400/401, which can never succeed. status_code keeps this provider-agnostic.
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
-        return status in (408, 409, 429) or status >= 500
+        # A 400 for a malformed generation is a sampling failure: asking again usually works.
+        return status in (408, 409, 429) or status >= 500 or (status == 400 and is_model_output_error(exc))
     return default_retry_on(exc)
 
 
 def is_permanent(exc: Exception) -> bool:
     # A rejected request (bad key, bad request) can't be fixed by retrying or resuming, so it ends the workflow.
-    # `not is_transient` only excludes 408/409/429 from the 4xx range.
+    # `not is_transient` excludes 408/409/429 and a 400 for a malformed generation, which stays resumable.
     status = getattr(exc, "status_code", None)
     return isinstance(status, int) and 400 <= status <= 499 and not is_transient(exc)
 
@@ -122,8 +134,17 @@ async def execute_node(state: WorkflowState) -> dict:
             call["id"] = call["id"] or f"call_{uuid4().hex}"
         return {"messages": new + [reply], "tool_rounds": state.tool_rounds + 1}
     if isinstance(reply, AIMessage) and reply.invalid_tool_calls and not reply.tool_calls and not at_cap:
-        # Let the model repair its call; the round count keeps a model that never manages it from looping.
-        return {"messages": new + [reply, HumanMessage(MALFORMED_PROMPT)], "tool_rounds": state.tool_rounds + 1}
+        # Providers send invalid calls back as assistant tool_calls, so each needs an id and a matching tool message.
+        # The round count keeps a model that never repairs its call from looping.
+        answers = []
+        for bad in reply.invalid_tool_calls:
+            bad["id"] = bad["id"] or f"call_{uuid4().hex}"
+            answers.append(
+                ToolMessage(
+                    f"{MALFORMED_PROMPT} Error: {bad['error']}", tool_call_id=bad["id"], name=bad["name"], status="error"
+                )
+            )
+        return {"messages": new + [reply] + answers, "tool_rounds": state.tool_rounds + 1}
     if not reply.text.strip():
         return fail(f"Step {len(state.results) + 1} produced an empty result")
     return {
@@ -159,7 +180,9 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
         if tool is None:
             done.append(ToolMessage(f"Unknown tool: {call['name']}", tool_call_id=call["id"] or "", status="error"))
             continue
-        key = ledger.idempotency_key(workflow_id, message.id or "", index)
+        if not message.id:
+            raise ValueError("The AI message has no message id, so its tool calls can't be keyed in the ledger.")
+        key = ledger.idempotency_key(workflow_id, message.id, index)
         row, created = await ledger.begin(
             key, workflow_id, len(state.results), call["name"], call["args"], write=not is_read_only(tool)
         )
@@ -178,7 +201,7 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
             if result.status != ledger.OUTCOME_UNKNOWN:
                 done.append(result.message)
                 continue
-        # Calls after this one wait: the human's answer may change what the LLM should do next.
+        # Later calls in the batch simply run after the human's decision; the LLM does not see the answer first.
         return {"messages": done, "outcome": "needs_reconciliation", "error": f"{call['name']} may or may not have run"}
     return {"messages": done}
 
