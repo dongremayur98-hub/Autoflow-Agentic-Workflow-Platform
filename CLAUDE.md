@@ -20,12 +20,12 @@ An AI platform that takes a business request, plans it, gets human approval, and
 
 ## Layout (target)
 ```
-autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py api.py
+autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py api.py
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
 alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py
-tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_main.py test_api.py test_tools.py test_notes_server.py
+tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_ledger.py test_main.py test_api.py test_tools.py test_notes_server.py
 docs/superpowers/specs/   # design docs
 docs/superpowers/plans/   # one plan per phase
 ```
@@ -45,11 +45,17 @@ Built so far: everything in the layout above.
 - `include_in_migrations` (in `db.py`) makes autogenerate ignore tables that aren't in `Base.metadata` (LangGraph's `checkpoint*`, `notes`). It lives in `db.py`, not `migrations/env.py`, because `env.py` runs migrations on import. `migrations/env.py` uses a sync engine on purpose: Alembic is a command-line tool, the one exception to "async everywhere".
 - Known limit: `migrations/env.py` imports `autoflow.db`, which imports `autoflow.config`, which builds the LLM at import, so `alembic` needs `LLM_MODEL` and `GROQ_API_KEY` in `.env`.
 - `autoflow/db.py` owns Postgres: the async SQLAlchemy `engine` and `workflows` table (id = thread_id, request, created_at) and a psycopg `AsyncConnectionPool` created with `open=False`.
-- `await init_db(graph)` opens the pool, creates tables, and attaches `AsyncPostgresSaver(pool)` as `graph.checkpointer` (the saver binds to the running event loop, so it can't be created at import). Only entry points call it; `await close_db()` closes the pool and engine. It tries one plain connection first, so a stopped Postgres fails fast with no pool retry spam.
+- `await init_db(graph)` opens the pool, sets up the LangGraph checkpoint tables, attaches `AsyncPostgresSaver(pool)` as `graph.checkpointer`, and checks the schema is at Alembic `head` (Alembic owns our tables) (the saver binds to the running event loop, so it can't be created at import). Only entry points call it; `await close_db()` closes the pool and engine. It tries one plain connection first, so a stopped Postgres fails fast with no pool retry spam.
 - Workflow status is never stored. `workflow_status(await graph.aget_state(config))` in `graph.py` derives it: not found / awaiting approval / stopped / rejected / completed.
 - Recovery (phase 5): `stopped` means unfinished work and no pending approval. That covers retries that ran out, a Ctrl-C and a crashed process. `await prepare_resume(graph, config)` then `await graph.ainvoke(None, config)` resumes it from the last checkpoint; finished steps aren't redone. `tools_node` skips calls whose answer was checkpointed, but a tool batch that dies midway checkpoints nothing, so a write may have run already. `prepare_resume` handles that: if the next node is `tools` and an unanswered call needs approval, it rewinds with `aupdate_state(..., as_node="execute")` so the call goes through `approve_tools` again (`Command(goto=...)` doesn't work: it also runs the pending `tools` task). A read-only batch is re-run directly. Tool execution on resume is therefore at-least-once, never silent for writes.
 - Known limit: `stopped` can't be told apart from "running in another process" (the API's `running` set is per process). `main.py open` asks "Resume?" for that reason; `POST /resume` can't ask. Fix when it matters: a Postgres advisory lock held for the length of each run, which would also lift the single-worker limit.
 - `config_for(workflow_id)` in `graph.py` builds the `thread_id` config; both entry points use it.
+
+## Execution ledger (reliability upgrade, task 2)
+- `tool_executions` table (`ToolExecution` in `db.py`, migration `0002`): one row per tool call, unique `idempotency_key` = `ledger.idempotency_key(workflow_id, message_id, index)` (sha256; never uses the provider's call id), plus `args`/`args_hash`, `write`, `status`, `attempt`, `result`/`error` (JSONB/text), `started_at`/`finished_at`. No foreign key to `workflows` until Phase 4 (graph tests use threads without workflow rows).
+- `autoflow/ledger.py`: plain module-level async functions (call them as `ledger.begin(...)` so tests can patch the module); each opens its own `AsyncSession(engine)` and commits before returning, so a row is durable before the tool runs. `begin` is `INSERT ... ON CONFLICT DO NOTHING` and returns `(row, created)`, so concurrent callers get exactly one `created=True`. Also `restart`, `finish`, `unknown_for`, `resolve` (`retry`/`done`/`skip`, else `ValueError`).
+- Statuses: `started`, `succeeded`, `failed_permanent`, `failed_transient`, `outcome_unknown`, `skipped`, `retry_approved`.
+- `next_action(row, created, safe)`: created or `retry_approved` -> `run`; `succeeded`/`failed_permanent`/`skipped` -> `reuse`; `started`/`outcome_unknown`/`failed_transient` -> `run` if `safe` (read-only) else `reconcile` (ask a human).
 
 ## API (phase 3)
 - `autoflow/api.py`: `POST /workflows` (201, returns the plan) · `POST /workflows/{id}/answer` (404 unknown, 409 if not awaiting approval) · `POST /workflows/{id}/resume` (404 unknown, 409 unless `stopped`; continues from the last checkpoint and returns the usual `WorkflowOut`, `stopped` again with `error` if it fails again) · `GET /workflows/{id}` · `GET /workflows` (newest 20).
