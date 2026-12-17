@@ -112,3 +112,31 @@ async def test_unstartable_mcp_server_prints_one_line(monkeypatch, capsys):
     assert await main.run([]) == 1
     out = capsys.readouterr().out
     assert out.strip() == "Can't start an MCP server: MCP server 'broken' failed to start: boom"
+
+
+async def test_ctrl_c_at_first_prompt_still_closes_cleanly(monkeypatch, capsys):
+    cancelling_at_cleanup = []
+
+    async def nothing(*args):
+        pass
+
+    async def record_close_tools():
+        # anyio task groups inside the real close_tools re-cancel a task that is still marked as cancelling.
+        task = asyncio.current_task()
+        cancelling_at_cleanup.append(task.cancelling() if task else None)
+
+    started = asyncio.Event()
+
+    async def hang(prompt):
+        started.set()
+        await asyncio.Event().wait()
+
+    for name, stub in [("init_db", nothing), ("close_db", nothing), ("connect_tools", nothing),
+                       ("close_tools", record_close_tools), ("ask", hang)]:
+        monkeypatch.setattr(main, name, stub)
+    task = asyncio.create_task(main.run([]))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    assert await task == 0
+    assert cancelling_at_cleanup == [0]
+    assert "Cancelled." in capsys.readouterr().out

@@ -49,6 +49,13 @@ def show_pending(pending: dict) -> str:
     return "\nApprove? (yes / no / or type changes)\n> "
 
 
+def uncancel():
+    # Ctrl-C under asyncio.run cancels the task; clearing that lets the status report and cleanup still await.
+    task = asyncio.current_task()
+    if task:
+        task.uncancel()
+
+
 async def drive(workflow_id: str, request: str | None = None):
     config = config_for(workflow_id)
     try:
@@ -65,10 +72,7 @@ async def drive(workflow_id: str, request: str | None = None):
     except (KeyboardInterrupt, EOFError):
         pass
     except asyncio.CancelledError:
-        # Ctrl-C under asyncio.run cancels the task; uncancel so the status report below can still await.
-        task = asyncio.current_task()
-        if task:
-            task.uncancel()
+        uncancel()
     except Exception as e:
         print(f"\nError: {e}")
 
@@ -127,7 +131,9 @@ async def run(args: list[str]) -> int:
     except ToolServerError as e:
         print(f"Can't start an MCP server: {e}")
         return 1
-    except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
+    except (KeyboardInterrupt, EOFError, asyncio.CancelledError) as e:
+        if isinstance(e, asyncio.CancelledError):
+            uncancel()
         print("\nCancelled.")
     finally:
         await close_tools()
