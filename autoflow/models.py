@@ -1,12 +1,27 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, ForeignKey, Identity, Integer, Text, func, text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
     pass
+
+
+Timestamp = DateTime(timezone=True)
 
 
 # Skip tables that exist in the database but not in our models (LangGraph's checkpoint tables, the notes table).
@@ -21,7 +36,7 @@ class Actor(Base):
     name: Mapped[str] = mapped_column(Text, unique=True)
     role: Mapped[str] = mapped_column(Text)
     key_hash: Mapped[str] = mapped_column(Text, unique=True)
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(Timestamp, server_default=func.now())
 
 
 class Workflow(Base):
@@ -29,9 +44,22 @@ class Workflow(Base):
 
     id: Mapped[str] = mapped_column(primary_key=True)
     request: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(Timestamp, server_default=func.now())
     owner_actor_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("actors.id", ondelete="SET NULL"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(Text, server_default="queued")
+    resume_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(Timestamp, nullable=True)
+    run_attempt: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    updated_at: Mapped[datetime] = mapped_column(Timestamp, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("owner_actor_id", "idempotency_key", name="uq_workflows_owner_idempotency_key"),
+        Index("ix_workflows_status_lease_expires_at", "status", "lease_expires_at"),
     )
 
 
@@ -50,15 +78,15 @@ class ToolExecution(Base):
     attempt: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     result: Mapped[object | None] = mapped_column(JSONB, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    started_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    started_at: Mapped[datetime] = mapped_column(Timestamp, server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(Timestamp, nullable=True)
 
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
-    ts: Mapped[datetime] = mapped_column(server_default=func.now())
+    ts: Mapped[datetime] = mapped_column(Timestamp, server_default=func.now())
     kind: Mapped[str] = mapped_column(Text)
     workflow_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     actor: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -74,8 +102,8 @@ class Approval(Base):
     payload: Mapped[dict] = mapped_column(JSONB)
     payload_hash: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text)
-    requested_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    expires_at: Mapped[datetime] = mapped_column()
+    requested_at: Mapped[datetime] = mapped_column(Timestamp, server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(Timestamp)
     decided_by: Mapped[str | None] = mapped_column(Text, nullable=True)
-    decided_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(Timestamp, nullable=True)
     feedback: Mapped[str] = mapped_column(Text, default="", server_default="")
