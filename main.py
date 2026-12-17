@@ -1,17 +1,12 @@
 import sys
 from uuid import uuid4
 
-from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 from psycopg import OperationalError
 
 from autoflow.db import add_workflow, init_db, list_workflows, pool
-from autoflow.graph import graph, workflow_status
+from autoflow.graph import config_for, graph, workflow_status
 from autoflow.state import WorkflowState
-
-
-def config_for(workflow_id: str) -> RunnableConfig:
-    return {"configurable": {"thread_id": workflow_id}}
 
 
 def drive(workflow_id: str, request: str | None = None):

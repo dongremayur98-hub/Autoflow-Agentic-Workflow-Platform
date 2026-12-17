@@ -8,6 +8,7 @@ import pytest  # noqa: E402
 from langchain_core.messages import AIMessage  # noqa: E402
 
 import autoflow.nodes  # noqa: E402
+from autoflow.db import init_db, pool  # noqa: E402
 from autoflow.state import Plan  # noqa: E402
 
 
@@ -42,3 +43,11 @@ def fake(monkeypatch):
     llm = FakeLLM(["research the market", "write the memo"])
     monkeypatch.setattr(autoflow.nodes, "llm", llm)
     return llm
+
+
+# A psycopg pool can't be reopened once closed, so this is the only place that closes it.
+@pytest.fixture(scope="session")
+def database():
+    init_db()
+    yield
+    pool.close()

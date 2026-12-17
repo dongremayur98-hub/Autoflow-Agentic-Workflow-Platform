@@ -1,3 +1,4 @@
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import StateSnapshot
 
@@ -17,6 +18,10 @@ builder.add_conditional_edges("approve", route_after_approval, ["plan", "execute
 builder.add_conditional_edges("execute", route_after_execute, ["execute", END])
 
 graph = builder.compile(checkpointer=checkpointer)
+
+
+def config_for(workflow_id: str) -> RunnableConfig:
+    return {"configurable": {"thread_id": workflow_id}}
 
 
 def workflow_status(snapshot: StateSnapshot) -> str:

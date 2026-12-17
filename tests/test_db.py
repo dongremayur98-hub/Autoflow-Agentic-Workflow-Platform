@@ -9,20 +9,13 @@ from sqlalchemy import text
 
 import autoflow.db
 from autoflow.config import DATABASE_URL
-from autoflow.db import add_workflow, engine, init_db, list_workflows, pool
+from autoflow.db import add_workflow, engine, init_db, list_workflows
 from autoflow.graph import builder, graph, workflow_status
 from autoflow.state import WorkflowState
 
 
-@pytest.fixture(scope="module", autouse=True)
-def database():
-    init_db()
-    yield
-    pool.close()
-
-
 @pytest.fixture(autouse=True)
-def empty_workflows():
+def empty_workflows(database):
     with engine.begin() as conn:
         conn.execute(text("TRUNCATE workflows"))
 
