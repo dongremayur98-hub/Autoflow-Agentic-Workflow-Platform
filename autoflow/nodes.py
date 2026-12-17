@@ -6,13 +6,13 @@ from autoflow.prompts import EXECUTOR_PROMPT, PLANNER_PROMPT, REVISION_PROMPT
 from autoflow.state import Plan, WorkflowState
 
 
-def plan_node(state: WorkflowState) -> dict:
+async def plan_node(state: WorkflowState) -> dict:
     revision = ""
     if state.feedback:
         revision = REVISION_PROMPT.format(plan="\n".join(state.plan), feedback=state.feedback)
     prompt = PLANNER_PROMPT.format(request=state.request, revision=revision)
     # json_schema uses the provider's native structured output; the default tool-calling mode can return None.
-    plan = llm.with_structured_output(Plan, method="json_schema").invoke(prompt)
+    plan = await llm.with_structured_output(Plan, method="json_schema").ainvoke(prompt)
     if not isinstance(plan, Plan):
         raise ValueError("The planner returned no plan.")
     return {"plan": plan.steps, "results": [], "decision": "", "feedback": ""}
@@ -28,10 +28,10 @@ def approve_node(state: WorkflowState) -> dict:
     return {"decision": "revise", "feedback": answer}
 
 
-def execute_node(state: WorkflowState) -> dict:
+async def execute_node(state: WorkflowState) -> dict:
     step = state.plan[len(state.results)]
     previous = "\n".join(state.results) or "None yet."
-    response = llm.invoke(EXECUTOR_PROMPT.format(request=state.request, step=step, previous=previous))
+    response = await llm.ainvoke(EXECUTOR_PROMPT.format(request=state.request, step=step, previous=previous))
     return {"results": state.results + [response.text]}
 
 

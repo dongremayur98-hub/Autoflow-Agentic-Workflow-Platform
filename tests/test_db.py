@@ -3,56 +3,57 @@ from uuid import uuid4
 import psycopg
 import pytest
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
 from sqlalchemy import text
 
 import autoflow.db
 from autoflow.config import DATABASE_URL
-from autoflow.db import add_workflow, engine, init_db, list_workflows
+from autoflow.db import add_workflow, engine, init_db, list_workflows, pool
 from autoflow.graph import builder, graph, workflow_status
 from autoflow.state import WorkflowState
 
+pytestmark = pytest.mark.anyio
+
 
 @pytest.fixture(autouse=True)
-def empty_workflows(database):
-    with engine.begin() as conn:
-        conn.execute(text("TRUNCATE workflows"))
+async def empty_workflows(database):
+    async with engine.begin() as conn:
+        await conn.execute(text("TRUNCATE workflows"))
 
 
-def test_tests_use_test_database():
+async def test_tests_use_test_database():
     assert DATABASE_URL.endswith("/autoflow_test")
 
 
-def test_init_db_twice_is_safe():
-    init_db()
+async def test_init_db_twice_is_safe():
+    await init_db(graph)
 
 
-def test_list_workflows_newest_first():
-    add_workflow("w1", "first")
-    add_workflow("w2", "second")
-    workflows = list_workflows()
+async def test_list_workflows_newest_first():
+    await add_workflow("w1", "first")
+    await add_workflow("w2", "second")
+    workflows = await list_workflows()
     assert [w.id for w in workflows] == ["w2", "w1"]
     assert workflows[0].request == "second"
 
 
-def test_list_workflows_respects_limit():
+async def test_list_workflows_respects_limit():
     for i in range(3):
-        add_workflow(f"w{i}", "r")
-    assert len(list_workflows(limit=2)) == 2
+        await add_workflow(f"w{i}", "r")
+    assert len(await list_workflows(limit=2)) == 2
 
 
-def test_paused_workflow_survives_restart(fake):
+async def test_paused_workflow_survives_restart(fake):
     config: RunnableConfig = {"configurable": {"thread_id": uuid4().hex}}
-    graph.invoke(WorkflowState(request="do x"), config)
-    with PostgresSaver.from_conn_string(DATABASE_URL) as fresh:
-        restarted = builder.compile(checkpointer=fresh)
-        assert workflow_status(restarted.get_state(config)) == "awaiting approval"
-        result = restarted.invoke(Command(resume="yes"), config)
+    await graph.ainvoke(WorkflowState(request="do x"), config)
+    restarted = builder.compile(checkpointer=AsyncPostgresSaver(pool))
+    assert workflow_status(await restarted.aget_state(config)) == "awaiting approval"
+    result = await restarted.ainvoke(Command(resume="yes"), config)
     assert result["results"] == ["result 1", "result 2"]
 
 
-def test_init_db_fails_fast_when_postgres_unreachable(monkeypatch):
+async def test_init_db_fails_fast_when_postgres_unreachable(monkeypatch):
     monkeypatch.setattr(autoflow.db, "DATABASE_URL", "postgresql://localhost:1/autoflow_test")
     with pytest.raises(psycopg.OperationalError):
-        init_db()
+        await init_db(graph)

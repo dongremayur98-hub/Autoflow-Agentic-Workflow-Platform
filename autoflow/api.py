@@ -1,6 +1,6 @@
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
-from threading import Lock
 from typing import Annotated
 from uuid import uuid4
 
@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, StringConstraints
 
-from autoflow.db import add_workflow, init_db, list_workflows, pool
+from autoflow.db import add_workflow, close_db, init_db, list_workflows
 from autoflow.graph import config_for, graph, workflow_status
 from autoflow.state import WorkflowState
 
@@ -41,24 +41,24 @@ class WorkflowSummary(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
+    await init_db(graph)
     yield
-    pool.close()
+    await close_db()
 
 
 app = FastAPI(title="Autoflow", lifespan=lifespan)
 
 # Ids executing in this process; the lock makes "check status, then mark running" one step.
 running: set[str] = set()
-running_lock = Lock()
+running_lock = asyncio.Lock()
 
 
 def status_of(workflow_id: str, snapshot: StateSnapshot) -> str:
     return "running" if workflow_id in running else workflow_status(snapshot)
 
 
-def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOut:
-    snapshot = graph.get_state(config_for(workflow_id))
+async def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOut:
+    snapshot = await graph.aget_state(config_for(workflow_id))
     return WorkflowOut(
         id=workflow_id,
         request=snapshot.values.get("request", ""),
@@ -69,53 +69,53 @@ def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOut:
     )
 
 
-def run(workflow_id: str, payload: WorkflowState | Command) -> WorkflowOut:
+async def run(workflow_id: str, payload: WorkflowState | Command) -> WorkflowOut:
     running.add(workflow_id)
     error = None
     try:
-        graph.invoke(payload, config_for(workflow_id))
+        await graph.ainvoke(payload, config_for(workflow_id))
     except Exception as e:
         error = str(e)
     finally:
         running.discard(workflow_id)
-    return workflow_out(workflow_id, error)
+    return await workflow_out(workflow_id, error)
 
 
 @app.post("/workflows", status_code=201)
-def create_workflow(body: NewWorkflow) -> WorkflowOut:
+async def create_workflow(body: NewWorkflow) -> WorkflowOut:
     workflow_id = uuid4().hex
-    add_workflow(workflow_id, body.request)
-    return run(workflow_id, WorkflowState(request=body.request))
+    await add_workflow(workflow_id, body.request)
+    return await run(workflow_id, WorkflowState(request=body.request))
 
 
 @app.get("/workflows")
-def get_workflows() -> list[WorkflowSummary]:
+async def get_workflows() -> list[WorkflowSummary]:
     return [
         WorkflowSummary(
             id=w.id,
             request=w.request,
-            status=status_of(w.id, graph.get_state(config_for(w.id))),
+            status=status_of(w.id, await graph.aget_state(config_for(w.id))),
             created_at=w.created_at,
         )
-        for w in list_workflows()
+        for w in await list_workflows()
     ]
 
 
 @app.get("/workflows/{workflow_id}")
-def get_workflow(workflow_id: str) -> WorkflowOut:
-    workflow = workflow_out(workflow_id)
+async def get_workflow(workflow_id: str) -> WorkflowOut:
+    workflow = await workflow_out(workflow_id)
     if workflow.status == "not found":
         raise HTTPException(404, "Workflow not found")
     return workflow
 
 
 @app.post("/workflows/{workflow_id}/answer")
-def answer_workflow(workflow_id: str, body: Answer) -> WorkflowOut:
-    with running_lock:
-        status = workflow_out(workflow_id).status
+async def answer_workflow(workflow_id: str, body: Answer) -> WorkflowOut:
+    async with running_lock:
+        status = (await workflow_out(workflow_id)).status
         if status == "not found":
             raise HTTPException(404, "Workflow not found")
         if status != "awaiting approval":
             raise HTTPException(409, f"Workflow is {status}, not awaiting approval")
         running.add(workflow_id)
-    return run(workflow_id, Command(resume=body.answer))
+    return await run(workflow_id, Command(resume=body.answer))

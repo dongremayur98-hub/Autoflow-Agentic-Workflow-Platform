@@ -1,3 +1,4 @@
+import asyncio
 from uuid import uuid4
 
 import pytest
@@ -5,6 +6,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 import main
 from autoflow.graph import builder
+
+pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture(autouse=True)
@@ -24,34 +27,44 @@ def answers(monkeypatch, *replies: str | type[BaseException]):
     monkeypatch.setattr("builtins.input", fake_input)
 
 
-def test_ctrl_c_at_approval_says_saved(fake, monkeypatch, capsys):
+async def test_ctrl_c_at_approval_says_saved(fake, monkeypatch, capsys):
     answers(monkeypatch, KeyboardInterrupt)
     workflow_id = uuid4().hex
-    main.drive(workflow_id, request="do x")
+    await main.drive(workflow_id, request="do x")
     assert f"Saved. Continue with: uv run python main.py open {workflow_id}" in capsys.readouterr().out
 
 
-def test_ctrl_c_mid_execution_says_stopped(fake, monkeypatch, capsys):
-    fake.fail_on_step = KeyboardInterrupt
+async def test_ctrl_c_mid_execution_says_stopped(fake, monkeypatch, capsys):
+    started = asyncio.Event()
+
+    async def hang(prompt):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fake, "ainvoke", hang)
     answers(monkeypatch, "yes")
-    main.drive(uuid4().hex, request="do x")
+    # asyncio.run turns Ctrl-C into cancelling the main task; this does the same.
+    task = asyncio.create_task(main.drive(uuid4().hex, request="do x"))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    await task
     out = capsys.readouterr().out
     assert "Workflow stopped." in out
     assert "Saved." not in out
 
 
-def test_llm_error_mid_execution_reports_without_traceback(fake, monkeypatch, capsys):
+async def test_llm_error_mid_execution_reports_without_traceback(fake, monkeypatch, capsys):
     fake.fail_on_step = RuntimeError
     answers(monkeypatch, "yes")
-    main.drive(uuid4().hex, request="do x")
+    await main.drive(uuid4().hex, request="do x")
     out = capsys.readouterr().out
     assert "LLM unavailable" in out
     assert "Workflow stopped." in out
 
 
-def test_approve_prints_results(fake, monkeypatch, capsys):
+async def test_approve_prints_results(fake, monkeypatch, capsys):
     answers(monkeypatch, "yes")
-    main.drive(uuid4().hex, request="do x")
+    await main.drive(uuid4().hex, request="do x")
     out = capsys.readouterr().out
     assert "## research the market\nresult 1" in out
     assert "## write the memo\nresult 2" in out

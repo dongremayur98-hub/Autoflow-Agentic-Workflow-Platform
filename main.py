@@ -1,35 +1,58 @@
+import asyncio
 import sys
+import threading
 from uuid import uuid4
 
 from langgraph.types import Command
 from psycopg import OperationalError
 
-from autoflow.db import add_workflow, init_db, list_workflows, pool
+from autoflow.db import add_workflow, close_db, init_db, list_workflows
 from autoflow.graph import config_for, graph, workflow_status
 from autoflow.state import WorkflowState
 
 
-def drive(workflow_id: str, request: str | None = None):
+async def ask(prompt: str) -> str:
+    # input() blocks its thread; in a daemon thread Ctrl-C can cancel the wait at once instead of after Enter.
+    loop = asyncio.get_running_loop()
+    answer: asyncio.Future[str] = loop.create_future()
+
+    def read():
+        try:
+            line = input(prompt)
+            loop.call_soon_threadsafe(lambda: answer.done() or answer.set_result(line))
+        except BaseException as e:
+            loop.call_soon_threadsafe(lambda: answer.done() or answer.set_exception(e))
+
+    threading.Thread(target=read, daemon=True).start()
+    return await answer
+
+
+async def drive(workflow_id: str, request: str | None = None):
     config = config_for(workflow_id)
     try:
         if request is not None:
-            graph.invoke(WorkflowState(request=request), config)
-        snapshot = graph.get_state(config)
+            await graph.ainvoke(WorkflowState(request=request), config)
+        snapshot = await graph.aget_state(config)
         while snapshot.interrupts:
             print("\nProposed plan:")
             for i, step in enumerate(snapshot.interrupts[0].value["plan"], 1):
                 print(f"  {i}. {step}")
             answer = ""
             while not answer:
-                answer = input("\nApprove? (yes / no / or type changes)\n> ").strip()
-            graph.invoke(Command(resume=answer), config)
-            snapshot = graph.get_state(config)
+                answer = (await ask("\nApprove? (yes / no / or type changes)\n> ")).strip()
+            await graph.ainvoke(Command(resume=answer), config)
+            snapshot = await graph.aget_state(config)
     except (KeyboardInterrupt, EOFError):
         pass
+    except asyncio.CancelledError:
+        # Ctrl-C under asyncio.run cancels the task; uncancel so the status report below can still await.
+        task = asyncio.current_task()
+        if task:
+            task.uncancel()
     except Exception as e:
         print(f"\nError: {e}")
 
-    snapshot = graph.get_state(config)
+    snapshot = await graph.aget_state(config)
     status = workflow_status(snapshot)
     if status == "awaiting approval":
         print(f"\nSaved. Continue with: uv run python main.py open {workflow_id}")
@@ -40,51 +63,54 @@ def drive(workflow_id: str, request: str | None = None):
         print(f"\nWorkflow {status}.")
 
 
-def new():
-    request = input("What should the workflow do?\n> ").strip()
+async def new():
+    request = (await ask("What should the workflow do?\n> ")).strip()
     workflow_id = uuid4().hex
-    add_workflow(workflow_id, request)
+    await add_workflow(workflow_id, request)
     print(f"Workflow {workflow_id}")
-    drive(workflow_id, request)
+    await drive(workflow_id, request)
 
 
-def history():
-    workflows = list_workflows()
+async def history():
+    workflows = await list_workflows()
     if not workflows:
         print("No workflows yet.")
     for w in workflows:
-        status = workflow_status(graph.get_state(config_for(w.id)))
+        status = workflow_status(await graph.aget_state(config_for(w.id)))
         print(f"{w.id}  {w.created_at:%Y-%m-%d %H:%M}  {status:<17}  {w.request[:60]}")
 
 
-def open_workflow(workflow_id: str):
-    if workflow_status(graph.get_state(config_for(workflow_id))) == "not found":
+async def open_workflow(workflow_id: str):
+    if workflow_status(await graph.aget_state(config_for(workflow_id))) == "not found":
         print("No workflow with that id.")
         return
-    drive(workflow_id)
+    await drive(workflow_id)
 
 
-def main() -> int:
-    args = sys.argv[1:]
+async def run(args: list[str]) -> int:
     try:
-        init_db()
+        await init_db(graph)
         if not args:
-            new()
+            await new()
         elif args[0] == "history":
-            history()
+            await history()
         elif args[0] == "open" and len(args) == 2:
-            open_workflow(args[1])
+            await open_workflow(args[1])
         else:
             print("Usage: uv run python main.py [history | open <id>]")
             return 2
     except OperationalError:
         print("Can't reach Postgres. Start it with: brew services start postgresql@16")
         return 1
-    except (KeyboardInterrupt, EOFError):
+    except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
         print("\nCancelled.")
     finally:
-        pool.close()
+        await close_db()
     return 0
+
+
+def main() -> int:
+    return asyncio.run(run(sys.argv[1:]))
 
 
 if __name__ == "__main__":

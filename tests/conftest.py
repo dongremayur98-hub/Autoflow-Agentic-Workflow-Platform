@@ -8,7 +8,8 @@ import pytest  # noqa: E402
 from langchain_core.messages import AIMessage  # noqa: E402
 
 import autoflow.nodes  # noqa: E402
-from autoflow.db import init_db, pool  # noqa: E402
+from autoflow.db import close_db, init_db  # noqa: E402
+from autoflow.graph import graph  # noqa: E402
 from autoflow.state import Plan  # noqa: E402
 
 
@@ -16,7 +17,7 @@ class FakePlanner:
     def __init__(self, llm: "FakeLLM"):
         self.llm = llm
 
-    def invoke(self, prompt):
+    async def ainvoke(self, prompt):
         self.llm.plan_prompts.append(str(prompt))
         return None if self.llm.steps is None else Plan(steps=self.llm.steps)
 
@@ -31,7 +32,7 @@ class FakeLLM:
     def with_structured_output(self, schema, **kwargs):
         return FakePlanner(self)
 
-    def invoke(self, prompt):
+    async def ainvoke(self, prompt):
         if self.fail_on_step:
             raise self.fail_on_step("LLM unavailable")
         self.step_prompts.append(str(prompt))
@@ -45,9 +46,15 @@ def fake(monkeypatch):
     return llm
 
 
+# One event loop for the whole session: the async pool is bound to the loop that opened it.
+@pytest.fixture(scope="session")
+def anyio_backend():
+    return "asyncio"
+
+
 # A psycopg pool can't be reopened once closed, so this is the only place that closes it.
 @pytest.fixture(scope="session")
-def database():
-    init_db()
+async def database(anyio_backend):
+    await init_db(graph)
     yield
-    pool.close()
+    await close_db()
