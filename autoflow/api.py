@@ -17,6 +17,10 @@ class NewWorkflow(BaseModel):
     request: NonEmpty
 
 
+class Answer(BaseModel):
+    answer: NonEmpty
+
+
 class WorkflowOut(BaseModel):
     id: str
     request: str
@@ -69,3 +73,13 @@ def get_workflow(workflow_id: str) -> WorkflowOut:
     if workflow.status == "not found":
         raise HTTPException(404, "Workflow not found")
     return workflow
+
+
+@app.post("/workflows/{workflow_id}/answer")
+def answer_workflow(workflow_id: str, body: Answer) -> WorkflowOut:
+    status = workflow_out(workflow_id).status
+    if status == "not found":
+        raise HTTPException(404, "Workflow not found")
+    if status != "awaiting approval":
+        raise HTTPException(409, f"Workflow is {status}, not awaiting approval")
+    return run(workflow_id, Command(resume=body.answer))

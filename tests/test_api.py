@@ -41,3 +41,47 @@ def test_planner_failure_is_reported_not_500(fake):
 def test_get_unknown_workflow_is_404():
     r = client.get("/workflows/nope")
     assert r.status_code == 404 and r.json() == {"detail": "Workflow not found"}
+
+
+@pytest.fixture
+def wid(fake):
+    return client.post("/workflows", json={"request": "do x"}).json()["id"]
+
+
+def test_yes_runs_every_step(wid):
+    r = client.post(f"/workflows/{wid}/answer", json={"answer": "yes"})
+    assert r.json()["status"] == "completed"
+    assert r.json()["results"] == ["result 1", "result 2"]
+
+
+def test_no_rejects(wid):
+    assert client.post(f"/workflows/{wid}/answer", json={"answer": "n"}).json()["status"] == "rejected"
+
+
+def test_feedback_replans_and_waits_again(wid, fake):
+    fake.steps = ["new step"]
+    r = client.post(f"/workflows/{wid}/answer", json={"answer": "shorter please"})
+    assert r.json()["status"] == "awaiting approval" and r.json()["plan"] == ["new step"]
+    assert "shorter please" in fake.plan_prompts[-1]
+
+
+def test_answer_after_completion_is_409(wid):
+    client.post(f"/workflows/{wid}/answer", json={"answer": "yes"})
+    r = client.post(f"/workflows/{wid}/answer", json={"answer": "yes"})
+    assert r.status_code == 409
+    assert r.json() == {"detail": "Workflow is completed, not awaiting approval"}
+
+
+def test_answer_unknown_workflow_is_404(fake):
+    assert client.post("/workflows/nope/answer", json={"answer": "yes"}).status_code == 404
+
+
+def test_blank_answer_is_422(wid):
+    assert client.post(f"/workflows/{wid}/answer", json={"answer": " "}).status_code == 422
+
+
+def test_llm_error_mid_execution_is_reported(wid, fake):
+    fake.fail_on_step = RuntimeError
+    r = client.post(f"/workflows/{wid}/answer", json={"answer": "yes"})
+    assert r.status_code == 200
+    assert r.json()["status"] == "stopped" and r.json()["error"] == "LLM unavailable"
