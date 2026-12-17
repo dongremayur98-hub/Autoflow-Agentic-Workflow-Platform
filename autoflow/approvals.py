@@ -7,8 +7,8 @@ from sqlalchemy.dialects.postgresql import insert
 
 from autoflow.config import APPROVAL_TTL_SECONDS
 from autoflow.db import session
-from autoflow.models import Approval
 from autoflow.ledger import strip_nul
+from autoflow.models import Approval
 
 PLAN = "plan"
 TOOL_BATCH = "tool_batch"

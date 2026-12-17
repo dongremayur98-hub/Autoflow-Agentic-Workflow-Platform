@@ -24,7 +24,8 @@ ROOT = Path(__file__).resolve().parent.parent
 engine = create_async_engine(
     DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1),
     hide_parameters=True,
-    pool_size=DB_POOL_SIZE, max_overflow=0,
+    pool_size=DB_POOL_SIZE,
+    max_overflow=0,
 )
 
 # PostgresSaver requires autocommit and dict rows; prepare_threshold=0 avoids prepared-statement clashes across pooled connections.
