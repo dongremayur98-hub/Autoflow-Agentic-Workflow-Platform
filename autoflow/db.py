@@ -1,16 +1,22 @@
 from datetime import datetime
+from pathlib import Path
 
 import psycopg
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph.state import CompiledStateGraph
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
-from sqlalchemy import Text, func, select
+from sqlalchemy import Text, func, select, text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from autoflow.config import DATABASE_URL
+
+ROOT = Path(__file__).resolve().parent.parent
 
 engine = create_async_engine(DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1))
 
@@ -26,12 +32,39 @@ class Base(DeclarativeBase):
     pass
 
 
+class SchemaOutOfDate(Exception):
+    pass
+
+
+# Skip tables that exist in the database but not in our models (LangGraph's checkpoint tables, the notes table).
+def include_in_migrations(obj, name, type_, reflected, compare_to) -> bool:
+    return not (type_ == "table" and reflected and compare_to is None)
+
+
 class Workflow(Base):
     __tablename__ = "workflows"
 
     id: Mapped[str] = mapped_column(primary_key=True)
     request: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+def head_revision() -> str:
+    head = ScriptDirectory.from_config(Config(ROOT / "alembic.ini")).get_current_head()
+    if head is None:
+        raise SchemaOutOfDate("No migrations found in migrations/versions")
+    return head
+
+
+async def check_schema() -> None:
+    fix = SchemaOutOfDate("Database schema is out of date. Run: uv run alembic upgrade head")
+    async with engine.connect() as conn:
+        try:
+            current = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar()
+        except ProgrammingError:
+            raise fix from None
+    if current != head_revision():
+        raise fix
 
 
 async def init_db(graph: CompiledStateGraph) -> None:
@@ -43,8 +76,7 @@ async def init_db(graph: CompiledStateGraph) -> None:
     checkpointer = AsyncPostgresSaver(pool)
     await checkpointer.setup()
     graph.checkpointer = checkpointer
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    await check_schema()
 
 
 async def close_db() -> None:
