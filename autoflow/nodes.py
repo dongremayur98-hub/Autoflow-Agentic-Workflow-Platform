@@ -11,8 +11,10 @@ def plan_node(state: WorkflowState) -> dict:
     if state.feedback:
         revision = REVISION_PROMPT.format(plan="\n".join(state.plan), feedback=state.feedback)
     prompt = PLANNER_PROMPT.format(request=state.request, revision=revision)
-    plan = llm.with_structured_output(Plan).invoke(prompt)
-    assert isinstance(plan, Plan)
+    # json_schema uses the provider's native structured output; the default tool-calling mode can return None.
+    plan = llm.with_structured_output(Plan, method="json_schema").invoke(prompt)
+    if not isinstance(plan, Plan):
+        raise ValueError("The planner returned no plan.")
     return {"plan": plan.steps, "results": [], "decision": "", "feedback": ""}
 
 

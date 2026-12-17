@@ -18,16 +18,16 @@ class FakePlanner:
 
     def invoke(self, prompt):
         self.llm.plan_prompts.append(str(prompt))
-        return Plan(steps=self.llm.steps)
+        return None if self.llm.steps is None else Plan(steps=self.llm.steps)
 
 
 class FakeLLM:
-    def __init__(self, steps: list[str]):
+    def __init__(self, steps: list[str] | None):
         self.steps = steps
         self.plan_prompts: list[str] = []
         self.step_prompts: list[str] = []
 
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema, **kwargs):
         return FakePlanner(self)
 
     def invoke(self, prompt):
@@ -96,3 +96,9 @@ def test_threads_are_independent(fake):
     result = graph.invoke(Command(resume="yes"), c1)
     assert result["request"] == "one"
     assert len(result["results"]) == 2
+
+
+def test_missing_plan_raises_clear_error(fake):
+    fake.steps = None
+    with pytest.raises(ValueError, match="no plan"):
+        start("do x")
