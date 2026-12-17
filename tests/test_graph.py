@@ -1,11 +1,12 @@
 from uuid import uuid4
 
 import pytest
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from autoflow.graph import builder, workflow_status
+from autoflow.graph import builder, config_for, workflow_status
 from autoflow.state import WorkflowState
 
 pytestmark = pytest.mark.anyio
@@ -17,12 +18,13 @@ def graph():
 
 
 async def start(graph, request: str):
-    config: RunnableConfig = {"configurable": {"thread_id": uuid4().hex}}
+    config = config_for(uuid4().hex)
     return config, await graph.ainvoke(WorkflowState(request=request), config)
 
 
 async def test_pauses_with_plan(fake, graph):
     _, result = await start(graph, "do x")
+    assert result["__interrupt__"][0].value["kind"] == "plan"
     assert result["__interrupt__"][0].value["plan"] == ["research the market", "write the memo"]
     assert fake.step_prompts == []
 
@@ -102,3 +104,110 @@ async def test_status_stopped_when_step_fails(fake, graph):
     with pytest.raises(RuntimeError):
         await graph.ainvoke(Command(resume="yes"), config)
     assert workflow_status(await graph.aget_state(config)) == "stopped"
+
+
+def tc(name: str, args: dict, id: str) -> dict:
+    return {"name": name, "args": args, "id": id, "type": "tool_call"}
+
+
+def calls(*tool_calls: dict) -> AIMessage:
+    return AIMessage(content="", tool_calls=list(tool_calls))
+
+
+def tool_messages(fake) -> list[ToolMessage]:
+    return [m for m in fake.messages_seen[-1] if isinstance(m, ToolMessage)]
+
+
+async def approved(graph):
+    config, _ = await start(graph, "do x")
+    return config, await graph.ainvoke(Command(resume="yes"), config)
+
+
+async def test_read_only_tool_runs_without_approval(fake, fake_tools, graph):
+    fake.steps = ["research"]
+    fake.replies = [calls(tc("lookup", {"q": "acme"}, "1")), AIMessage("brief done")]
+    _, result = await approved(graph)
+    assert "__interrupt__" not in result
+    assert result["results"] == ["brief done"]
+    assert fake_tools == [("lookup", {"q": "acme"})]
+
+
+async def test_write_tool_pauses_with_only_pending_calls(fake, fake_tools, graph):
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("lookup", {"q": "a"}, "1"), tc("save", {"text": "x"}, "2"))]
+    _, result = await approved(graph)
+    assert result["__interrupt__"][0].value == {"kind": "tool", "tool_calls": [{"name": "save", "args": {"text": "x"}}]}
+    assert fake_tools == []
+
+
+async def test_approved_write_tool_runs(fake, fake_tools, graph):
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("save", {"text": "x"}, "1")), AIMessage("saved it")]
+    config, _ = await approved(graph)
+    result = await graph.ainvoke(Command(resume="yes"), config)
+    assert fake_tools == [("save", {"text": "x"})]
+    assert result["results"] == ["saved it"]
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def test_denied_write_tool_tells_llm_and_read_only_still_runs(fake, fake_tools, graph):
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("lookup", {"q": "a"}, "1"), tc("save", {"text": "x"}, "2")), AIMessage("did not save")]
+    config, _ = await approved(graph)
+    result = await graph.ainvoke(Command(resume="not now"), config)
+    assert fake_tools == [("lookup", {"q": "a"})]
+    denial = next(m for m in tool_messages(fake) if m.tool_call_id == "2")
+    assert denial.content == "Denied by the user: not now" and denial.status == "error"
+    assert result["results"] == ["did not save"]
+
+
+async def test_unknown_tool_becomes_error_message(fake, fake_tools, graph):
+    fake.steps = ["x"]
+    fake.replies = [calls(tc("nope", {}, "1")), AIMessage("done")]
+    config, result = await approved(graph)
+    assert result["__interrupt__"][0].value["tool_calls"] == [{"name": "nope", "args": {}}]
+    result = await graph.ainvoke(Command(resume="yes"), config)
+    [error] = tool_messages(fake)
+    assert error.content == "Unknown tool: nope" and error.status == "error"
+    assert result["results"] == ["done"]
+
+
+async def test_failing_tool_becomes_error_message(fake, fake_tools, graph):
+    fake.steps = ["x"]
+    fake.replies = [calls(tc("boom", {}, "1")), AIMessage("done anyway")]
+    config, _ = await approved(graph)
+    [error] = tool_messages(fake)
+    assert error.content == "Tool failed: connection lost" and error.status == "error"
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def test_tool_round_cap_forces_final_answer(fake, fake_tools, graph):
+    fake.steps = ["x"]
+    fake.replies = [calls(tc("lookup", {"q": "a"}, str(i))) for i in range(6)] + [AIMessage("final")]
+    _, result = await approved(graph)
+    assert result["results"] == ["final"]
+    assert fake.bound_calls == 6
+
+
+async def test_messages_reset_between_steps(fake, fake_tools, graph):
+    fake.replies = [calls(tc("lookup", {"q": "a"}, "1")), AIMessage("step one done"), AIMessage("step two done")]
+    _, result = await approved(graph)
+    assert result["results"] == ["step one done", "step two done"]
+    assert len(fake.messages_seen[-1]) == 1
+
+
+async def test_long_tool_heavy_run_is_not_cut_off(fake, fake_tools, graph):
+    fake.steps = ["a", "b", "c", "d"]
+    fake.replies = [
+        reply
+        for _ in range(4)
+        for reply in [calls(tc("lookup", {"q": "x"}, str(i))) for i in range(3)] + [AIMessage("ok")]
+    ]
+    _, result = await approved(graph)
+    assert result["results"] == ["ok", "ok", "ok", "ok"]
+
+
+async def test_planner_prompt_lists_tools(fake, fake_tools, graph):
+    await start(graph, "do x")
+    assert "- lookup: Look something up." in fake.plan_prompts[0]
+    assert "- save: Save text." in fake.plan_prompts[0]

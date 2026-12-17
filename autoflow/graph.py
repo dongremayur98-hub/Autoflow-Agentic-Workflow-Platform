@@ -2,19 +2,31 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import StateSnapshot
 
-from autoflow.nodes import approve_node, execute_node, plan_node, route_after_approval, route_after_execute
+from autoflow.nodes import (
+    approve_plan_node,
+    approve_tools_node,
+    execute_node,
+    plan_node,
+    route_after_execute,
+    route_after_plan_approval,
+    tools_node,
+)
 from autoflow.state import WorkflowState
 
 builder = StateGraph(WorkflowState)
 
 builder.add_node("plan", plan_node)
-builder.add_node("approve", approve_node)
+builder.add_node("approve_plan", approve_plan_node)
 builder.add_node("execute", execute_node)
+builder.add_node("approve_tools", approve_tools_node)
+builder.add_node("tools", tools_node)
 
 builder.add_edge(START, "plan")
-builder.add_edge("plan", "approve")
-builder.add_conditional_edges("approve", route_after_approval, ["plan", "execute", END])
-builder.add_conditional_edges("execute", route_after_execute, ["execute", END])
+builder.add_edge("plan", "approve_plan")
+builder.add_conditional_edges("approve_plan", route_after_plan_approval, ["plan", "execute", END])
+builder.add_conditional_edges("execute", route_after_execute, ["approve_tools", "tools", "execute", END])
+builder.add_edge("approve_tools", "tools")
+builder.add_edge("tools", "execute")
 
 graph = builder.compile()
 

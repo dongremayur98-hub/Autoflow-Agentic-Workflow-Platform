@@ -6,7 +6,9 @@ os.environ["DATABASE_URL"] = "postgresql://localhost:5432/autoflow_test"
 
 import pytest  # noqa: E402
 from langchain_core.messages import AIMessage  # noqa: E402
+from langchain_core.tools import StructuredTool  # noqa: E402
 
+import autoflow.mcp_client  # noqa: E402
 import autoflow.nodes  # noqa: E402
 from autoflow.db import close_db, init_db  # noqa: E402
 from autoflow.graph import graph  # noqa: E402
@@ -28,15 +30,35 @@ class FakeLLM:
         self.plan_prompts: list[str] = []
         self.step_prompts: list[str] = []
         self.fail_on_step: type[BaseException] | None = None
+        self.replies: list[AIMessage] = []
+        self.bound: list[str] = []
+        self.bound_calls = 0
+        self.messages_seen: list[list] = []
 
     def with_structured_output(self, schema, **kwargs):
         return FakePlanner(self)
+
+    def bind_tools(self, tools):
+        self.bound = [t.name for t in tools]
+        return FakeBound(self)
 
     async def ainvoke(self, prompt):
         if self.fail_on_step:
             raise self.fail_on_step("LLM unavailable")
         self.step_prompts.append(str(prompt))
+        self.messages_seen.append(list(prompt) if isinstance(prompt, list) else [prompt])
+        if self.replies:
+            return self.replies.pop(0)
         return AIMessage(content=f"result {len(self.step_prompts)}")
+
+
+class FakeBound:
+    def __init__(self, llm: FakeLLM):
+        self.llm = llm
+
+    async def ainvoke(self, prompt):
+        self.llm.bound_calls += 1
+        return await self.llm.ainvoke(prompt)
 
 
 @pytest.fixture
@@ -58,3 +80,31 @@ async def database(anyio_backend):
     await init_db(graph)
     yield
     await close_db()
+
+
+@pytest.fixture
+def fake_tools(monkeypatch):
+    calls: list[tuple[str, dict]] = []
+
+    def lookup(q: str) -> str:
+        """Look something up."""
+        calls.append(("lookup", {"q": q}))
+        return f"found {q}"
+
+    def save(text: str) -> str:
+        """Save text."""
+        calls.append(("save", {"text": text}))
+        return "saved"
+
+    def boom() -> str:
+        """Always fails."""
+        raise RuntimeError("connection lost")
+
+    # Same metadata shape the MCP adapter produces for real tools.
+    tools = [
+        StructuredTool.from_function(lookup, metadata={"readOnlyHint": True}),
+        StructuredTool.from_function(save),
+        StructuredTool.from_function(boom, metadata={"readOnlyHint": True}),
+    ]
+    monkeypatch.setattr(autoflow.mcp_client, "tools", tools)
+    return calls

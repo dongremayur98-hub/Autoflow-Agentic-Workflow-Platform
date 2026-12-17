@@ -1,3 +1,7 @@
+from typing import Annotated
+
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 
 
@@ -13,3 +17,5 @@ class WorkflowState(BaseModel):
     decision: str = ""  # "approve" | "reject" | "revise"
     feedback: str = ""
     results: list[str] = []
+    messages: Annotated[list[AnyMessage], add_messages] = []  # the current step's tool conversation
+    tool_rounds: int = 0
