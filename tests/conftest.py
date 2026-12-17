@@ -15,6 +15,10 @@ from autoflow.graph import graph  # noqa: E402
 from autoflow.state import Plan  # noqa: E402
 
 
+class Crash(BaseException):
+    """Stands in for a process dying mid-tool: `tools_node` only catches Exception."""
+
+
 class FakePlanner:
     def __init__(self, llm: "FakeLLM"):
         self.llm = llm
@@ -118,3 +122,19 @@ def fake_tools(monkeypatch):
     ]
     monkeypatch.setattr(autoflow.mcp_client, "tools", tools)
     return calls
+
+
+@pytest.fixture
+def crash_once(fake_tools):
+    # A read-only tool that kills the run the first time it is called; put it after a write call in a batch.
+    state = {"crashed": False}
+
+    def crash() -> str:
+        """Dies once."""
+        if not state["crashed"]:
+            state["crashed"] = True
+            raise Crash()
+        return "ok"
+
+    autoflow.mcp_client.tools.append(StructuredTool.from_function(crash, metadata={"readOnlyHint": True}))
+    return Crash

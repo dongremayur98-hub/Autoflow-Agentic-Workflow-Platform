@@ -75,7 +75,7 @@ async def test_stopped_workflow_prints_the_resume_command(fake, monkeypatch, cap
 
 async def test_open_stopped_workflow_resumes_and_prints_results(fake, monkeypatch, capsys):
     fake.fail_on_step = RuntimeError
-    answers(monkeypatch, "yes")
+    answers(monkeypatch, "yes", "yes")  # approve the plan, then confirm the resume
     workflow_id = uuid4().hex
     await main.drive(workflow_id, request="do x")
     capsys.readouterr()
@@ -84,6 +84,40 @@ async def test_open_stopped_workflow_resumes_and_prints_results(fake, monkeypatc
     out = capsys.readouterr().out
     assert "## research the market\nresult 1" in out
     assert "## write the memo\nresult 2" in out
+
+
+async def test_declining_the_resume_prompt_leaves_the_workflow_stopped(fake, monkeypatch, capsys):
+    fake.fail_on_step = RuntimeError
+    answers(monkeypatch, "yes", "no")
+    workflow_id = uuid4().hex
+    await main.drive(workflow_id, request="do x")
+    capsys.readouterr()
+    fake.fail_on_step = None
+    calls_before = len(fake.step_prompts)
+    await main.open_workflow(workflow_id)
+    assert len(fake.step_prompts) == calls_before
+    assert f"main.py open {workflow_id}" in capsys.readouterr().out
+
+
+async def test_open_after_an_interrupted_write_asks_before_running_it_again(fake, fake_tools, crash_once, monkeypatch, capsys):
+    fake.steps = ["save it"]
+    batch = [
+        {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"},
+        {"name": "crash", "args": {}, "id": "2", "type": "tool_call"},
+    ]
+    fake.replies = [AIMessage("", tool_calls=batch), AIMessage("done")]
+    workflow_id = uuid4().hex
+    answers(monkeypatch, "yes", "yes")  # approve the plan and the write; the crash then kills the run
+    with pytest.raises(crash_once):
+        await main.drive(workflow_id, request="do x")
+    assert fake_tools == [("save", {"text": "x"})]
+    capsys.readouterr()
+
+    answers(monkeypatch, "yes", "no")  # confirm the resume, then refuse the write
+    await main.open_workflow(workflow_id)
+    out = capsys.readouterr().out
+    assert "The workflow wants to run:" in out and "save(" in out
+    assert fake_tools == [("save", {"text": "x"})]
 
 
 async def test_open_completed_workflow_does_not_run_the_graph(fake, monkeypatch, capsys):

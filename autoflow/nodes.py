@@ -20,6 +20,15 @@ def last_ai_message(state: WorkflowState) -> AIMessage | None:
     return next((m for m in reversed(state.messages) if isinstance(m, AIMessage)), None)
 
 
+def unanswered_calls(messages: list) -> list[ToolCall]:
+    message = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+    if message is None:
+        return []
+    after = messages[messages.index(message) + 1 :]
+    answered = {m.tool_call_id for m in after if isinstance(m, ToolMessage)}
+    return [c for c in message.tool_calls if (c["id"] or "") not in answered]
+
+
 def needs_approval(call: ToolCall) -> bool:
     tool = find_tool(call["name"])
     return tool is None or not is_read_only(tool)
@@ -95,16 +104,9 @@ def approve_tools_node(state: WorkflowState) -> dict:
 
 
 async def tools_node(state: WorkflowState) -> dict:
-    message = last_ai_message(state)
-    if message is None:
-        return {}
-    after = state.messages[state.messages.index(message) + 1 :]
-    answered = {m.tool_call_id for m in after if isinstance(m, ToolMessage)}
     results = []
-    for call in message.tool_calls:
+    for call in unanswered_calls(state.messages):
         call_id = call["id"] or ""
-        if call_id in answered:
-            continue
         tool = find_tool(call["name"])
         if tool is None:
             results.append(ToolMessage(f"Unknown tool: {call['name']}", tool_call_id=call_id, status="error"))

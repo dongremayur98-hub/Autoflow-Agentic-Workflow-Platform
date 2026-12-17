@@ -6,7 +6,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from autoflow.graph import builder, config_for, workflow_status
+from autoflow.graph import builder, config_for, prepare_resume, workflow_status
 from autoflow.nodes import is_transient
 from autoflow.state import WorkflowState
 
@@ -192,6 +192,49 @@ async def test_resume_does_not_rerun_a_tool_that_already_ran(fake, fake_tools, g
     await graph.ainvoke(None, config)
     assert fake_tools == [("save", {"text": "x"})]
     assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def stop_in_tool_batch(fake, graph, crash, batch):
+    fake.steps = ["save it"]
+    fake.replies = [calls(*batch), AIMessage("done")]
+    config, _ = await start(graph, "do x")
+    with pytest.raises(crash):
+        result = await graph.ainvoke(Command(resume="yes"), config)  # approves the plan
+        if "__interrupt__" in result:
+            await graph.ainvoke(Command(resume="yes"), config)  # approves the write
+    return config
+
+
+async def test_resume_asks_again_before_rerunning_a_write_from_an_interrupted_batch(fake, fake_tools, crash_once, graph):
+    batch = [tc("save", {"text": "x"}, "1"), tc("crash", {}, "2")]
+    config = await stop_in_tool_batch(fake, graph, crash_once, batch)
+    assert workflow_status(await graph.aget_state(config)) == "stopped"
+    assert fake_tools == [("save", {"text": "x"})]
+    await prepare_resume(graph, config)
+    result = await graph.ainvoke(None, config)
+    assert result["__interrupt__"][0].value == {"kind": "tool", "tool_calls": [{"name": "save", "args": {"text": "x"}}]}
+    assert fake_tools == [("save", {"text": "x"})]
+    await graph.ainvoke(Command(resume="no"), config)
+    assert fake_tools == [("save", {"text": "x"})]
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def test_resume_reruns_an_interrupted_read_only_batch_without_asking(fake, fake_tools, crash_once, graph):
+    batch = [tc("lookup", {"q": "a"}, "1"), tc("crash", {}, "2")]
+    config = await stop_in_tool_batch(fake, graph, crash_once, batch)
+    await prepare_resume(graph, config)
+    assert (await graph.aget_state(config)).next == ("tools",)
+    await graph.ainvoke(None, config)
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def test_prepare_resume_leaves_other_stops_alone(fake, graph):
+    config, _ = await start(graph, "do x")
+    fake.fail_on_step = RuntimeError
+    with pytest.raises(RuntimeError):
+        await graph.ainvoke(Command(resume="yes"), config)
+    await prepare_resume(graph, config)
+    assert (await graph.aget_state(config)).next == ("execute",)
 
 
 def tc(name: str, args: dict, id: str) -> dict:

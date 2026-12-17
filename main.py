@@ -8,7 +8,7 @@ from langgraph.types import Command
 from psycopg import OperationalError
 
 from autoflow.db import add_workflow, close_db, init_db, list_workflows
-from autoflow.graph import config_for, graph, workflow_status
+from autoflow.graph import config_for, graph, prepare_resume, workflow_status
 from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
 from autoflow.state import WorkflowState
 
@@ -62,8 +62,11 @@ async def drive(workflow_id: str, request: str | None = None):
         if request is not None:
             await graph.ainvoke(WorkflowState(request=request), config)
         elif workflow_status(await graph.aget_state(config)) == "stopped":
-            print("Resuming...")
-            await graph.ainvoke(None, config)
+            # A stopped-looking workflow may still be running in another terminal or the API; only the user can tell.
+            prompt = "\nThis workflow stopped. Resume it? Say no if it may still be running elsewhere. (yes / no)\n> "
+            if (await ask(prompt)).strip().lower() in ("yes", "y"):
+                await prepare_resume(graph, config)
+                await graph.ainvoke(None, config)
         snapshot = await graph.aget_state(config)
         while snapshot.interrupts:
             prompt = show_pending(snapshot.interrupts[0].value)

@@ -254,3 +254,24 @@ async def test_resume_that_fails_again_is_reported_and_stays_resumable(client, w
     assert r.json()["status"] == "stopped" and r.json()["error"] == "LLM unavailable"
     fake.fail_on_step = None
     assert (await resume(client, wid)).json()["status"] == "completed"
+
+
+async def test_resume_after_an_interrupted_write_asks_for_approval_again(client, fake, fake_tools, crash_once):
+    fake.steps = ["save it"]
+    batch = [
+        {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"},
+        {"name": "crash", "args": {}, "id": "2", "type": "tool_call"},
+    ]
+    fake.replies = [AIMessage("", tool_calls=batch), AIMessage("done")]
+    body = await create(client)
+    body = (await answer(client, body["id"], "yes", body["interrupt_id"])).json()  # approve the plan
+    with pytest.raises(crash_once):
+        await answer(client, body["id"], "yes", body["interrupt_id"])  # approve the write; the crash kills the run
+    assert fake_tools == [("save", {"text": "x"})]
+    assert (await client.get(f"/workflows/{body['id']}")).json()["status"] == "stopped"
+
+    r = await resume(client, body["id"])
+    assert r.status_code == 200
+    assert r.json()["status"] == "awaiting approval"
+    assert r.json()["pending"] == {"kind": "tool", "tool_calls": [{"name": "save", "args": {"text": "x"}}]}
+    assert fake_tools == [("save", {"text": "x"})]

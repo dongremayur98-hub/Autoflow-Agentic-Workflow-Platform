@@ -9,7 +9,7 @@ from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, StringConstraints
 
 from autoflow.db import add_workflow, close_db, init_db, list_workflows
-from autoflow.graph import config_for, graph, workflow_status
+from autoflow.graph import config_for, graph, prepare_resume, workflow_status
 from autoflow.mcp_client import close_tools, connect_tools
 from autoflow.state import WorkflowState
 
@@ -94,6 +94,8 @@ async def run(workflow_id: str, payload: WorkflowState | Command | None) -> Work
     running.add(workflow_id)
     error = None
     try:
+        if payload is None:
+            await prepare_resume(graph, config_for(workflow_id))
         await graph.ainvoke(payload, config_for(workflow_id))
     except Exception as e:
         error = str(e)

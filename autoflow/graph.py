@@ -1,5 +1,6 @@
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import RetryPolicy, StateSnapshot
 
 from autoflow.nodes import (
@@ -7,10 +8,12 @@ from autoflow.nodes import (
     approve_tools_node,
     execute_node,
     is_transient,
+    needs_approval,
     plan_node,
     route_after_execute,
     route_after_plan_approval,
     tools_node,
+    unanswered_calls,
 )
 from autoflow.state import WorkflowState
 
@@ -49,3 +52,11 @@ def workflow_status(snapshot: StateSnapshot) -> str:
     if snapshot.values.get("decision") == "reject":
         return "rejected"
     return "completed"
+
+
+async def prepare_resume(graph: CompiledStateGraph, config: RunnableConfig) -> None:
+    snapshot = await graph.aget_state(config)
+    # A write that ran before a crash isn't checkpointed; re-running `tools` could repeat it unasked. Rewinding to just
+    # after `execute` sends it through approve_tools again. (Command(goto=...) would run the pending tools node too.)
+    if snapshot.next == ("tools",) and any(needs_approval(c) for c in unanswered_calls(snapshot.values["messages"])):
+        await graph.aupdate_state(config, {}, as_node="execute")
