@@ -1,10 +1,14 @@
+import asyncio
 import os
+from pathlib import Path
 
 os.environ.setdefault("LLM_MODEL", "groq:openai/gpt-oss-20b")
 os.environ.setdefault("GROQ_API_KEY", "test-key")
 os.environ["DATABASE_URL"] = "postgresql://localhost:5432/autoflow_test"
 
 import pytest  # noqa: E402
+from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
 from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_core.tools import StructuredTool  # noqa: E402
 
@@ -13,6 +17,9 @@ import autoflow.nodes  # noqa: E402
 from autoflow.db import close_db, init_db  # noqa: E402
 from autoflow.graph import graph  # noqa: E402
 from autoflow.state import Plan  # noqa: E402
+
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class Crash(BaseException):
@@ -91,6 +98,7 @@ def anyio_backend():
 # A psycopg pool can't be reopened once closed, so this is the only place that closes it.
 @pytest.fixture(scope="session")
 async def database(anyio_backend):
+    await asyncio.to_thread(command.upgrade, Config(ROOT / "alembic.ini"), "head")
     await init_db(graph)
     yield
     await close_db()

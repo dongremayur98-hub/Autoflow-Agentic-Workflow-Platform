@@ -24,7 +24,8 @@ autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py 
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
-tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_main.py test_api.py test_tools.py test_notes_server.py
+alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py
+tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_main.py test_api.py test_tools.py test_notes_server.py
 docs/superpowers/specs/   # design docs
 docs/superpowers/plans/   # one plan per phase
 ```
@@ -40,6 +41,9 @@ Built so far: everything in the layout above.
 - The planner prompt lists the available tools. `config_for()` sets `recursion_limit=100`, because each tool round is two graph steps.
 
 ## Persistence (phase 2)
+- **Schema is Alembic-managed.** `init_db` no longer creates tables: `check_schema()` compares `alembic_version` with `head_revision()` and raises `SchemaOutOfDate` ("Run: uv run alembic upgrade head"); `main.run` prints it and returns 1. Add a table or column by editing the model in `db.py` and running `uv run alembic revision --autogenerate -m "..."`, then review the file. `0001_baseline` creates `workflows` only if missing, so databases made by the old `create_all` are adopted without `alembic stamp`.
+- `include_in_migrations` (in `db.py`) makes autogenerate ignore tables that aren't in `Base.metadata` (LangGraph's `checkpoint*`, `notes`). It lives in `db.py`, not `migrations/env.py`, because `env.py` runs migrations on import. `migrations/env.py` uses a sync engine on purpose: Alembic is a command-line tool, the one exception to "async everywhere".
+- Known limit: `migrations/env.py` imports `autoflow.db`, which imports `autoflow.config`, which builds the LLM at import, so `alembic` needs `LLM_MODEL` and `GROQ_API_KEY` in `.env`.
 - `autoflow/db.py` owns Postgres: the async SQLAlchemy `engine` and `workflows` table (id = thread_id, request, created_at) and a psycopg `AsyncConnectionPool` created with `open=False`.
 - `await init_db(graph)` opens the pool, creates tables, and attaches `AsyncPostgresSaver(pool)` as `graph.checkpointer` (the saver binds to the running event loop, so it can't be created at import). Only entry points call it; `await close_db()` closes the pool and engine. It tries one plain connection first, so a stopped Postgres fails fast with no pool retry spam.
 - Workflow status is never stored. `workflow_status(await graph.aget_state(config))` in `graph.py` derives it: not found / awaiting approval / stopped / rejected / completed.
@@ -66,6 +70,7 @@ Built so far: everything in the layout above.
 ## Testing
 - Tests swap the model with the `fake` fixture from `tests/conftest.py`; they never call a real LLM.
 - Graph logic tests compile `builder` with `InMemorySaver`; `tests/test_db.py` uses Postgres.
+- The session `database` fixture runs `alembic upgrade head` on `autoflow_test` before `init_db`. `tests/test_migrations.py` (sync tests) checks models and migrations agree, downgrade/upgrade, and baseline adoption; each leaves the database at `head`.
 - Tests need Postgres running and the `autoflow_test` database; conftest forces `DATABASE_URL` to it, so tests never touch `autoflow`.
 - `[tool.pytest.ini_options] pythonpath = ["."]` lets tests import `autoflow` without installing it.
 - Async tests use anyio's pytest plugin (`pytestmark = pytest.mark.anyio`). The session-scoped `anyio_backend` keeps one event loop for the whole run, because the async pool is bound to the loop that opened it.
@@ -76,6 +81,7 @@ Built so far: everything in the layout above.
 
 ## Commands
 - Install a dependency: `uv add <pkg>`
+- Migrate the database: `uv run alembic upgrade head` (run it first on a new or behind database) · new migration: `uv run alembic revision --autogenerate -m "..."`
 - Run the CLI: `uv run python main.py` (new workflow) · `main.py history` · `main.py open <id>` (on a `stopped` workflow it asks "Resume?" first, then continues)
 - Run the API: `uv run uvicorn autoflow.api:app --reload`, then open http://127.0.0.1:8000/docs
 - MCP servers start automatically with `new`, `open` and the API; the fetch server needs `uvx` (ships with uv) and network on first run.
@@ -84,7 +90,7 @@ Built so far: everything in the layout above.
 - Postgres (Homebrew): `brew services start|stop postgresql@16`; database `autoflow`; test database `autoflow_test` (`createdb autoflow_test` once)
 
 ## Dependencies
-- Runtime: langchain, langgraph, langchain-groq, pydantic, python-dotenv, sqlalchemy[asyncio], psycopg[binary,pool], langgraph-checkpoint-postgres, fastapi, uvicorn, mcp (1.x), langchain-mcp-adapters
+- Runtime: alembic, langchain, langgraph, langchain-groq, pydantic, python-dotenv, sqlalchemy[asyncio], psycopg[binary,pool], langgraph-checkpoint-postgres, fastapi, uvicorn, mcp (1.x), langchain-mcp-adapters
 - Dev: pytest, pyright (configured under `[tool.pyright]` in pyproject.toml to use `.venv`); httpx and anyio come in transitively
 
 ## Claude Code plugins (project scope, in `.claude/settings.json`)

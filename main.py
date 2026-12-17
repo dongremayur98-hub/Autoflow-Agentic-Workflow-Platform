@@ -7,7 +7,7 @@ from uuid import uuid4
 from langgraph.types import Command
 from psycopg import OperationalError
 
-from autoflow.db import add_workflow, close_db, init_db, list_workflows
+from autoflow.db import SchemaOutOfDate, add_workflow, close_db, init_db, list_workflows
 from autoflow.graph import config_for, graph, prepare_resume, workflow_status
 from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
 from autoflow.state import WorkflowState
@@ -135,6 +135,9 @@ async def run(args: list[str]) -> int:
             return 2
     except OperationalError:
         print("Can't reach Postgres. Start it with: brew services start postgresql@16")
+        return 1
+    except SchemaOutOfDate as e:
+        print(e)
         return 1
     except ToolServerError as e:
         print(f"Can't start an MCP server: {e}")

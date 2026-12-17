@@ -57,3 +57,9 @@ async def test_init_db_fails_fast_when_postgres_unreachable(monkeypatch):
     monkeypatch.setattr(autoflow.db, "DATABASE_URL", "postgresql://localhost:1/autoflow_test")
     with pytest.raises(psycopg.OperationalError):
         await init_db(graph)
+
+
+async def test_check_schema_names_the_fix_when_behind(monkeypatch):
+    monkeypatch.setattr(autoflow.db, "head_revision", lambda: "zzz")
+    with pytest.raises(autoflow.db.SchemaOutOfDate, match="alembic upgrade head"):
+        await autoflow.db.check_schema()
