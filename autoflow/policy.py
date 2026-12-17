@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import re
 import socket
 from dataclasses import dataclass, field
 from typing import Literal, cast
@@ -133,6 +134,14 @@ async def check_call(tool: BaseTool, args: dict) -> str | None:
 
 
 FENCE_CLOSE = "</untrusted_tool_output>"
+FENCE_CLOSE_RE = re.compile(r"<\s*/\s*untrusted_tool_output[^>]*>", re.IGNORECASE)
+
+
+def strip_closers(text: str) -> str:
+    # Repeat: removing one closer can join the pieces around it into a new one.
+    while (cleaned := FENCE_CLOSE_RE.sub("", text)) != text:
+        text = cleaned
+    return text
 
 
 def truncate_bytes(text: str, limit: int) -> str:
@@ -142,14 +151,15 @@ def truncate_bytes(text: str, limit: int) -> str:
 def shape_output(tool_name: str, content: str | list, policy: ToolPolicy | None) -> str | list:
     if policy is None:
         return content
-    open_tag = f'<untrusted_tool_output tool="{tool_name}">\n'
+    safe_name = re.sub(r'["<>\r\n]', "", tool_name)
+    open_tag = f'<untrusted_tool_output tool="{safe_name}">\n'
     limit = policy.max_output_bytes
     if isinstance(content, str):
         text = content
         if len(text.encode()) > limit:
             text = truncate_bytes(text, limit) + f"\n[output truncated at {limit} bytes]"
         if policy.untrusted:
-            text = f"{open_tag}{text.replace(FENCE_CLOSE, '')}\n{FENCE_CLOSE}"
+            text = f"{open_tag}{strip_closers(text)}\n{FENCE_CLOSE}"
         return text
     blocks: list = []
     left = limit
@@ -171,7 +181,11 @@ def shape_output(tool_name: str, content: str | list, policy: ToolPolicy | None)
         indexes = [i for i, b in enumerate(blocks) if isinstance(b, dict) and isinstance(b.get("text"), str)]
         if indexes:
             for i in indexes:
-                blocks[i] = {**blocks[i], "text": blocks[i]["text"].replace(FENCE_CLOSE, "")}
+                blocks[i] = {**blocks[i], "text": strip_closers(blocks[i]["text"])}
+            # A closer split across blocks survives per-block stripping; escape every "<" in that case.
+            if strip_closers("".join(blocks[i]["text"] for i in indexes)) != "".join(blocks[i]["text"] for i in indexes):
+                for i in indexes:
+                    blocks[i] = {**blocks[i], "text": blocks[i]["text"].replace("<", "&lt;")}
             first, last = indexes[0], indexes[-1]
             blocks[first] = {**blocks[first], "text": open_tag + blocks[first]["text"]}
             blocks[last] = {**blocks[last], "text": blocks[last]["text"] + f"\n{FENCE_CLOSE}"}
