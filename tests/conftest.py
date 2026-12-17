@@ -1,5 +1,6 @@
 import asyncio
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 
 os.environ.setdefault("LLM_MODEL", "groq:openai/gpt-oss-20b")
@@ -11,10 +12,11 @@ from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_core.tools import StructuredTool  # noqa: E402
+from sqlalchemy import text  # noqa: E402
 
 import autoflow.mcp_client  # noqa: E402
 import autoflow.nodes  # noqa: E402
-from autoflow.db import close_db, init_db  # noqa: E402
+from autoflow.db import close_db, engine, init_db  # noqa: E402
 from autoflow.graph import graph  # noqa: E402
 from autoflow.state import Plan  # noqa: E402
 
@@ -146,3 +148,79 @@ def crash_once(fake_tools):
 
     autoflow.mcp_client.tools.append(StructuredTool.from_function(crash, metadata={"readOnlyHint": True}))
     return Crash
+
+
+@dataclass
+class LedgerTools:
+    calls: list[tuple[str, dict]] = field(default_factory=list)
+    invocations: dict[str, int] = field(default_factory=dict)
+    keys_received: list[str | None] = field(default_factory=list)
+    fail_first: int = 0
+    slow_first: bool = False
+
+
+@pytest.fixture
+async def ledger_tools(monkeypatch, database):
+    async with engine.begin() as conn:
+        await conn.execute(text("TRUNCATE tool_executions"))
+    env = LedgerTools()
+    seen: set[str] = set()
+
+    def count(name: str) -> int:
+        env.invocations[name] = env.invocations.get(name, 0) + 1
+        return env.invocations[name]
+
+    def lookup(q: str) -> str:
+        """Look something up."""
+        count("lookup")
+        return f"found {q}"
+
+    def save(text: str) -> str:
+        """Save text."""
+        count("save")
+        env.calls.append(("save", {"text": text}))
+        return "saved"
+
+    # Slow and flaky tools are async so a timeout can cancel them; a sync tool runs in a thread that can't be stopped.
+    async def slow_save(text: str) -> str:
+        """Save text, slowly."""
+        count("slow_save")
+        env.calls.append(("slow_save", {"text": text}))
+        await asyncio.sleep(5)
+        return "saved"
+
+    async def flaky_lookup(q: str) -> str:
+        """Look something up; fails the first `fail_first` times."""
+        if count("flaky_lookup") <= env.fail_first:
+            raise ConnectionError("connection reset")
+        return f"found {q}"
+
+    async def save_once(text: str, idempotency_key: str) -> str:
+        """Save text; a repeated idempotency key is not saved again."""
+        count("save_once")
+        env.keys_received.append(idempotency_key)
+        if idempotency_key not in seen:
+            seen.add(idempotency_key)
+            env.calls.append(("save_once", {"text": text}))
+            if env.slow_first:
+                env.slow_first = False
+                await asyncio.sleep(5)
+        return "saved"
+
+    def rich() -> list[dict]:
+        """Returns content blocks."""
+        count("rich")
+        return [{"type": "text", "text": "block one"}, {"type": "text", "text": "block two"}]
+
+    read_only = {"readOnlyHint": True}
+    tools = [
+        StructuredTool.from_function(lookup, metadata=read_only),
+        StructuredTool.from_function(save),
+        StructuredTool.from_function(coroutine=slow_save, name="slow_save", description="Save text, slowly."),
+        StructuredTool.from_function(coroutine=flaky_lookup, name="flaky_lookup", description="Flaky lookup.", metadata=read_only),
+        StructuredTool.from_function(coroutine=save_once, name="save_once", description="Idempotent save."),
+        StructuredTool.from_function(rich, metadata=read_only),
+    ]
+    monkeypatch.setattr(autoflow.mcp_client, "tools", tools)
+    monkeypatch.setattr(autoflow.mcp_client, "idempotent", {"save_once"})
+    return env

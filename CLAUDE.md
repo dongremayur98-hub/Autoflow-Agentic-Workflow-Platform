@@ -20,12 +20,12 @@ An AI platform that takes a business request, plans it, gets human approval, and
 
 ## Layout (target)
 ```
-autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py api.py
+autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py execution.py api.py
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
 alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py
-tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_ledger.py test_main.py test_api.py test_tools.py test_notes_server.py
+tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_ledger.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py
 docs/superpowers/specs/   # design docs
 docs/superpowers/plans/   # one plan per phase
 ```
@@ -57,6 +57,21 @@ Built so far: everything in the layout above.
 - Statuses: `started`, `succeeded`, `failed_permanent`, `failed_transient`, `outcome_unknown`, `skipped`, `retry_approved`.
 - `next_action(row, created, safe)`: created or `retry_approved` -> `run`; `succeeded`/`failed_permanent`/`skipped` -> `reuse`; `started`/`outcome_unknown`/`failed_transient` -> `run` if `safe` (read-only) else `reconcile` (ask a human).
 
+## Tool execution (reliability upgrade, task 3)
+- Config: `TOOL_TIMEOUT_SECONDS` (default 30, one tool call) and `LLM_TIMEOUT_SECONDS` (default 60, passed as `timeout=` to `init_chat_model`) in `.env`/`.env.example`.
+- `autoflow/execution.py`: `execute_call(tool, call, key, safe)` runs one call under `asyncio.timeout(TOOL_TIMEOUT_SECONDS)`, tries up to `TOOL_MAX_ATTEMPTS` (3) times only when `safe`, with `BACKOFF_BASE * 2**attempt` plus up to 50% jitter, and records the outcome via `ledger.finish` (called outside the error handling, so a DB failure propagates). `stored_message(row, call)` rebuilds the `ToolMessage` for a finished row (`succeeded`/`failed_permanent`/`skipped`). Tests monkeypatch `autoflow.execution.TOOL_TIMEOUT_SECONDS`, `TOOL_MAX_ATTEMPTS` and `BACKOFF_BASE`.
+- `classify(exc)`: transient = `TimeoutError`, `ConnectionError`, `OSError`, anyio closed/broken stream, `McpError` code 408 (client request timeout) or -32000 (connection closed); everything else (including `ToolException`) is permanent. A server-side tool error does not raise: the MCP adapter returns a `ToolMessage` with `status="error"`, which is permanent too.
+- `safe` = `tools.is_safe_to_repeat(tool)`: read-only, or the tool accepts an idempotency key.
+
+| Outcome | Ledger status | Retried? | Message to the LLM |
+|---|---|---|---|
+| success | `succeeded` (result = message content, str or content blocks, stored as-is) | no | the result |
+| permanent error or server-reported error | `failed_permanent` | no | error "Tool failed: ..." |
+| transient error, safe tool, attempts used up | `failed_transient` | up to 3 attempts | error "Tool failed: ..." |
+| transient error, unsafe write | `outcome_unknown` | never (it may have happened) | error saying the result is unknown |
+
+- `idempotency_key` convention for MCP servers: a tool that wants safe retries declares an optional argument named exactly `idempotency_key` and ignores a key it has already seen. `connect_tools` adds such tools to `mcp_client.idempotent` and removes the argument from the schema, so the LLM never sees it; `execute_call` injects the ledger key. `idempotent` is cleared in `close_tools`; read it at call time.
+
 ## API (phase 3)
 - `autoflow/api.py`: `POST /workflows` (201, returns the plan) · `POST /workflows/{id}/answer` (404 unknown, 409 if not awaiting approval) · `POST /workflows/{id}/resume` (404 unknown, 409 unless `stopped`; continues from the last checkpoint and returns the usual `WorkflowOut`, `stopped` again with `error` if it fails again) · `GET /workflows/{id}` · `GET /workflows` (newest 20).
 - Endpoints are `async def`. Requests block until the graph pauses or ends; approving waits until the next pause or the end.
@@ -82,7 +97,7 @@ Built so far: everything in the layout above.
 - Async tests use anyio's pytest plugin (`pytestmark = pytest.mark.anyio`). The session-scoped `anyio_backend` keeps one event loop for the whole run, because the async pool is bound to the loop that opened it.
 - A psycopg pool can't be reopened once closed: the session-scoped `database` fixture in conftest is the only place tests open and close it. Tests that call `main.run()` must stub `init_db`/`close_db`.
 - API tests use `httpx.AsyncClient(transport=ASGITransport(app=app))`, which skips the lifespan and shares the test's loop (not `TestClient`, which runs its own loop).
-- `fake_tools` swaps `mcp_client.tools` for `lookup` (read-only), `save` (no annotations) and `boom` (raises). `FakeLLM.replies` scripts tool-call replies; `FakeLLM.failures` is a list of exceptions raised one per LLM call (planner or step) before it succeeds, and `FakeLLM.attempts` counts every call (a `None` in `failures` lets that call succeed). `crash_once` adds a read-only `crash` tool that raises a `BaseException` the first time, to simulate the process dying mid tool batch; it returns the exception class. Retry tests wait for real backoff (a few seconds); `fail_on_step = RuntimeError` is instant because `RuntimeError` is never retried. `tests/test_tools.py` starts the real notes server over stdio against `autoflow_test`.
+- `fake_tools` swaps `mcp_client.tools` for `lookup` (read-only), `save` (no annotations) and `boom` (raises). `FakeLLM.replies` scripts tool-call replies; `FakeLLM.failures` is a list of exceptions raised one per LLM call (planner or step) before it succeeds, and `FakeLLM.attempts` counts every call (a `None` in `failures` lets that call succeed). `crash_once` adds a read-only `crash` tool that raises a `BaseException` the first time, to simulate the process dying mid tool batch; it returns the exception class. `ledger_tools` (needs `database`, truncates `tool_executions`) swaps in `lookup`, `save`, `slow_save`, `flaky_lookup`, `save_once` (idempotent) and `rich` (content blocks) and returns a `LedgerTools` object (`calls`, `invocations`, `keys_received`, `fail_first`, `slow_first`); slow or flaky tools are async so a timeout can cancel them. Retry tests wait for real backoff (a few seconds); `fail_on_step = RuntimeError` is instant because `RuntimeError` is never retried. `tests/test_tools.py` starts the real notes server over stdio against `autoflow_test`.
 - Simulate Ctrl-C in async tests by cancelling the task (that's what `asyncio.run` does), not by raising `KeyboardInterrupt` inside a task.
 
 ## Commands

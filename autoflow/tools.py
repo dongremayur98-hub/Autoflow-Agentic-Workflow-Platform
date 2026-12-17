@@ -10,3 +10,8 @@ def is_read_only(tool: BaseTool) -> bool:
 
 def find_tool(name: str) -> BaseTool | None:
     return next((t for t in mcp_client.tools if t.name == name), None)
+
+
+def is_safe_to_repeat(tool: BaseTool) -> bool:
+    # A read changes nothing; a write is safe only if its server dedupes on the idempotency key we send.
+    return is_read_only(tool) or tool.name in mcp_client.idempotent

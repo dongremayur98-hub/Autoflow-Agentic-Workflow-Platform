@@ -15,6 +15,7 @@ CONFIG_PATH = ROOT / "mcp_servers.json"
 
 tools: list[BaseTool] = []
 stack: AsyncExitStack | None = None
+idempotent: set[str] = set()
 
 
 class ToolServerError(Exception):
@@ -46,6 +47,19 @@ def first_error(e: BaseException) -> BaseException:
     return e
 
 
+def hide_idempotency_key(tool: BaseTool) -> None:
+    schema = tool.args_schema
+    if not isinstance(schema, dict) or "idempotency_key" not in schema.get("properties", {}):
+        return
+    idempotent.add(tool.name)
+    # The key comes from the ledger, so the LLM must never see or fill it.
+    tool.args_schema = {
+        **schema,
+        "properties": {k: v for k, v in schema["properties"].items() if k != "idempotency_key"},
+        "required": [k for k in schema.get("required", []) if k != "idempotency_key"],
+    }
+
+
 async def connect_tools(path: Path = CONFIG_PATH) -> None:
     global stack
     connections, always_ask = load_connections(path)
@@ -59,6 +73,8 @@ async def connect_tools(path: Path = CONFIG_PATH) -> None:
                 # Annotations are the server's own claims; "approval": "always" stops trusting them.
                 for tool in loaded:
                     tool.metadata = {**(tool.metadata or {}), "readOnlyHint": False}
+            for tool in loaded:
+                hide_idempotency_key(tool)
             tools.extend(loaded)
         except Exception as e:
             await close_tools()
@@ -71,3 +87,4 @@ async def close_tools() -> None:
         await stack.aclose()
         stack = None
     tools.clear()
+    idempotent.clear()
