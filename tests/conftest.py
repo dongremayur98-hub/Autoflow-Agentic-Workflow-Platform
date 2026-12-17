@@ -109,7 +109,7 @@ async def database(anyio_backend):
 
 async def empty_ledger():
     async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE tool_executions"))
+        await conn.execute(text("TRUNCATE tool_executions, audit_events"))
 
 
 # Async and on `database`: tools_node records every call in the tool_executions table.

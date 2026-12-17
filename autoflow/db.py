@@ -70,6 +70,17 @@ class ToolExecution(Base):
     finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
 
 
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    ts: Mapped[datetime] = mapped_column(server_default=func.now())
+    kind: Mapped[str] = mapped_column(Text)
+    workflow_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actor: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detail: Mapped[dict] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"))
+
+
 def head_revision() -> str:
     head = ScriptDirectory.from_config(Config(ROOT / "alembic.ini")).get_current_head()
     if head is None:

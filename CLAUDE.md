@@ -20,12 +20,12 @@ An AI platform that takes a business request, plans it, gets human approval, and
 
 ## Layout (target)
 ```
-autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py execution.py api.py
+autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
-alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py 0002_tool_executions.py
-tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_ledger.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py
+alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py 0002_tool_executions.py 0003_audit_events.py
+tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_ledger.py test_audit.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py
 docs/superpowers/specs/   # design docs
 docs/superpowers/plans/   # one plan per phase
 ```
@@ -79,6 +79,10 @@ Built so far: everything in the layout above.
 | transient error, unsafe write | `outcome_unknown` | never (it may have happened) | error saying the result is unknown |
 
 - `idempotency_key` convention for MCP servers: a tool that wants safe retries declares an optional argument named exactly `idempotency_key` and ignores a key it has already seen. `connect_tools` adds such tools to `mcp_client.idempotent` and removes the argument from the schema, so the LLM never sees it; `execute_call` injects the ledger key. `idempotent` is cleared in `close_tools`; read it at call time.
+
+## Audit (upgrade phase 3, task 1)
+- `audit_events` table (`AuditEvent` in `db.py`, migration `0003`): `id`, `ts`, `kind`, `workflow_id`, `actor`, `detail` (JSONB). It is append-only: a Postgres trigger (`audit_events_append_only`) rejects `UPDATE` and `DELETE` ("audit_events is append-only"), so app bugs cannot rewrite history. `TRUNCATE` is not blocked (tests use it).
+- `autoflow/audit.py`: `await audit.record(kind, *, workflow_id=None, actor=None, **detail)` (own session, commits, `detail` goes through `ledger.strip_nul`) and `await audit.events(kind=None, workflow_id=None)` (oldest first). Call it as `audit.record(...)` so tests can patch the module.
 
 ## API (phase 3)
 - `autoflow/api.py`: `POST /workflows` (201, returns the plan) · `POST /workflows/{id}/answer` (404 unknown, 409 unless awaiting approval or needs reconciliation) · `POST /workflows/{id}/resume` (404 unknown, 409 unless `stopped`; continues from the last checkpoint and returns the usual `WorkflowOut`, `stopped` again with `error` if it fails again) · `GET /workflows/{id}` · `GET /workflows` (newest 20).
