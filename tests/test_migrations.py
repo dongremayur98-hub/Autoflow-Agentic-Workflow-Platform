@@ -80,10 +80,16 @@ TIMESTAMP_COLUMNS = [
 def test_workflow_lifecycle_columns_exist(sync_engine):
     command.upgrade(Config(ALEMBIC_INI), "head")
     with sync_engine.connect() as conn:
-        names = conn.execute(
-            text("SELECT column_name FROM information_schema.columns WHERE table_name = 'workflows'")
-        ).scalars().all()
-    assert LIFECYCLE_COLUMNS <= set(names)
+        rows = conn.execute(
+            text(
+                "SELECT column_name, is_nullable, column_default FROM information_schema.columns "
+                "WHERE table_name = 'workflows'"
+            )
+        ).all()
+    columns = {name: (nullable, default) for name, nullable, default in rows}
+    assert LIFECYCLE_COLUMNS <= set(columns)
+    assert columns["status"][0] == "NO" and "queued" in columns["status"][1]
+    assert columns["run_attempt"][0] == "NO" and columns["run_attempt"][1] == "0"
 
 
 def test_timestamps_are_timezone_aware(sync_engine):
@@ -154,3 +160,42 @@ def test_upgrade_from_an_empty_schema(sync_engine):
                 assert conn.execute(text("SELECT to_regclass(:t)"), {"t": table}).scalar() == table
     finally:
         command.upgrade(config, "head")
+
+
+def test_timestamp_values_keep_their_wall_clock_through_the_conversion(sync_engine):
+    config = Config(ALEMBIC_INI)
+    wall = "2026-01-02 03:04:05"
+    probes = [("approvals", "expires_at"), ("audit_events", "ts"), ("workflows", "created_at")]
+
+    def read(conn, as_local):
+        out = []
+        for table, column in probes:
+            expr = f"{column} AT TIME ZONE current_setting('TimeZone')" if as_local else column
+            where = {"approvals": "id = 'mig-ts'", "audit_events": "kind = 'mig_ts'", "workflows": "id = 'mig-ts'"}[table]
+            out.append(str(conn.execute(text(f"SELECT {expr} FROM {table} WHERE {where}")).scalar()))
+        return out
+
+    command.upgrade(config, "head")
+    try:
+        command.downgrade(config, "0005")
+        with sync_engine.begin() as conn:
+            conn.execute(text(f"INSERT INTO workflows (id, request, created_at) VALUES ('mig-ts', 'x', '{wall}')"))
+            conn.execute(text(f"INSERT INTO audit_events (kind, ts) VALUES ('mig_ts', '{wall}')"))
+            conn.execute(
+                text(
+                    "INSERT INTO approvals (id, workflow_id, kind, payload, payload_hash, status, expires_at) "
+                    f"VALUES ('mig-ts', 'w', 'plan', '{{}}', 'h', 'pending', '{wall}')"
+                )
+            )
+        command.upgrade(config, "head")
+        with sync_engine.connect() as conn:
+            assert read(conn, as_local=True) == [wall] * 3
+        command.downgrade(config, "0005")
+        with sync_engine.connect() as conn:
+            assert read(conn, as_local=False) == [wall] * 3
+    finally:
+        command.upgrade(config, "head")
+        with sync_engine.begin() as conn:
+            conn.execute(text("TRUNCATE audit_events"))
+            conn.execute(text("DELETE FROM approvals WHERE id = 'mig-ts'"))
+            conn.execute(text("DELETE FROM workflows WHERE id = 'mig-ts'"))

@@ -49,8 +49,6 @@ def upgrade() -> None:
         postgresql_using="expires_at AT TIME ZONE " + TZ_NAME)
     op.alter_column("approvals", "decided_at", type_=TZ, existing_type=sa.DateTime(), existing_nullable=True,
         postgresql_using="decided_at AT TIME ZONE " + TZ_NAME)
-    op.alter_column("workflows", "created_at", type_=TZ, existing_type=sa.DateTime(), existing_nullable=False,
-        server_default=sa.func.now(), postgresql_using="created_at AT TIME ZONE " + TZ_NAME)
 
 
 def downgrade() -> None:
@@ -70,8 +68,6 @@ def downgrade() -> None:
         postgresql_using="expires_at AT TIME ZONE " + TZ_NAME)
     op.alter_column("approvals", "decided_at", type_=sa.DateTime(), existing_type=TZ, existing_nullable=True,
         postgresql_using="decided_at AT TIME ZONE " + TZ_NAME)
-    op.alter_column("workflows", "created_at", type_=sa.DateTime(), existing_type=TZ, existing_nullable=False,
-        server_default=sa.func.now(), postgresql_using="created_at AT TIME ZONE " + TZ_NAME)
     op.drop_index("ix_workflows_status_lease_expires_at", table_name="workflows")
     op.drop_constraint("uq_workflows_owner_idempotency_key", "workflows", type_="unique")
     for column in [
