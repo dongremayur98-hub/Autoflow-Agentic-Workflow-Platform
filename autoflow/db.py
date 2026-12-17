@@ -9,7 +9,8 @@ from langgraph.graph.state import CompiledStateGraph
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
-from sqlalchemy import Text, func, select, text
+from sqlalchemy import BigInteger, Boolean, Identity, Integer, Text, func, select, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -47,6 +48,25 @@ class Workflow(Base):
     id: Mapped[str] = mapped_column(primary_key=True)
     request: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class ToolExecution(Base):
+    __tablename__ = "tool_executions"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    workflow_id: Mapped[str] = mapped_column(Text, index=True)
+    idempotency_key: Mapped[str] = mapped_column(Text, unique=True)
+    step_index: Mapped[int] = mapped_column(Integer)
+    tool_name: Mapped[str] = mapped_column(Text)
+    args_hash: Mapped[str] = mapped_column(Text)
+    args: Mapped[dict] = mapped_column(JSONB)
+    write: Mapped[bool] = mapped_column(Boolean)
+    status: Mapped[str] = mapped_column(Text)
+    attempt: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    result: Mapped[object | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
 
 
 def head_revision() -> str:
