@@ -109,7 +109,7 @@ async def database(anyio_backend):
 
 async def empty_ledger():
     async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE tool_executions, audit_events"))
+        await conn.execute(text("TRUNCATE tool_executions, audit_events, approvals"))
 
 
 @pytest.fixture

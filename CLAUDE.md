@@ -20,12 +20,12 @@ An AI platform that takes a business request, plans it, gets human approval, and
 
 ## Layout (target)
 ```
-autoflow/  __init__.py config.py policy.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
+autoflow/  __init__.py config.py approvals.py policy.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
-alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py 0002_tool_executions.py 0004_actors.py 0003_audit_events.py
-tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_ledger.py test_audit.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py test_auth.py
+alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py 0002_tool_executions.py 0005_approvals.py 0004_actors.py 0003_audit_events.py
+tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_migrations.py test_ledger.py test_audit.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py test_approvals.py test_auth.py
 docs/superpowers/specs/   # design docs
 docs/superpowers/plans/   # one plan per phase
 ```
@@ -89,6 +89,10 @@ Built so far: everything in the layout above.
 ## Audit (upgrade phase 3, task 1)
 - `audit_events` table (`AuditEvent` in `db.py`, migration `0003`): `id`, `ts`, `kind`, `workflow_id`, `actor`, `detail` (JSONB). It is append-only: a Postgres trigger (`audit_events_append_only`) rejects `UPDATE` and `DELETE` ("audit_events is append-only"), so app bugs cannot rewrite history. `TRUNCATE` is not blocked (tests use it).
 - `autoflow/audit.py`: `await audit.record(kind, *, workflow_id=None, actor=None, **detail)` (own session, commits, `detail` goes through `ledger.strip_nul`) and `await audit.events(kind=None, workflow_id=None)` (oldest first). Call it as `audit.record(...)` so tests can patch the module.
+
+## Approvals (upgrade phase 3, task 8)
+- `approvals` table (`Approval` in `db.py`, migration `0005`): id = `approval_id(workflow_id, kind, round)` (sha256, 32 chars), `kind` (`plan` or `tool_batch`), `payload`, `payload_hash` (`hash_payload`: sha256 of sorted-key JSON), `status` (`pending`, `approved`, `rejected`, `revised`, `expired`), `expires_at`, `decided_by`, `decided_at`, `feedback`.
+- `autoflow/approvals.py`: `request` is `INSERT ... ON CONFLICT DO NOTHING` (same round with a different payload raises `ValueError`); `expires_at = now() + APPROVAL_TTL_SECONDS` (default 86400, `.env`). `decide` is one `UPDATE ... WHERE id, workflow_id, status='pending', payload_hash, expires_at > now() RETURNING`, so a decision is bound to the exact payload the human saw and exactly one concurrent decider wins. The loser gets `ApprovalNotFound` (unknown id or another workflow) or `ApprovalConflict.reason`: `not_pending`, `expired` (the row is marked `expired` first; wins over `stale`) or `stale` (hash differs). `is_approved(workflow_id, hash)` is true only for an approved `tool_batch` row.
 
 ## API (phase 3)
 - `autoflow/api.py`: `POST /workflows` (201, returns the plan) · `POST /workflows/{id}/answer` (404 unknown, 409 unless awaiting approval or needs reconciliation) · `POST /workflows/{id}/resume` (404 unknown, 409 unless `stopped`; continues from the last checkpoint and returns the usual `WorkflowOut`, `stopped` again with `error` if it fails again) · `GET /workflows/{id}` · `GET /workflows` (newest 20).
