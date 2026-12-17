@@ -22,6 +22,7 @@ class NewWorkflow(BaseModel):
 
 class Answer(BaseModel):
     answer: NonEmpty
+    interrupt_id: str
 
 
 class WorkflowOut(BaseModel):
@@ -31,6 +32,7 @@ class WorkflowOut(BaseModel):
     plan: list[str]
     results: list[str]
     pending: dict | None = None
+    interrupt_id: str | None = None
     error: str | None = None
 
 
@@ -70,6 +72,7 @@ async def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOu
         plan=snapshot.values.get("plan", []),
         results=snapshot.values.get("results", []),
         pending=snapshot.interrupts[0].value if snapshot.interrupts else None,
+        interrupt_id=snapshot.interrupts[0].id if snapshot.interrupts else None,
         error=error,
     )
 
@@ -117,10 +120,13 @@ async def get_workflow(workflow_id: str) -> WorkflowOut:
 @app.post("/workflows/{workflow_id}/answer")
 async def answer_workflow(workflow_id: str, body: Answer) -> WorkflowOut:
     async with running_lock:
-        status = (await workflow_out(workflow_id)).status
-        if status == "not found":
+        workflow = await workflow_out(workflow_id)
+        if workflow.status == "not found":
             raise HTTPException(404, "Workflow not found")
-        if status != "awaiting approval":
-            raise HTTPException(409, f"Workflow is {status}, not awaiting approval")
+        if workflow.status != "awaiting approval":
+            raise HTTPException(409, f"Workflow is {workflow.status}, not awaiting approval")
+        # An answer approves only what the client was shown, not whatever is pending by the time it arrives.
+        if body.interrupt_id != workflow.interrupt_id:
+            raise HTTPException(409, "That approval is out of date; reload the workflow")
         running.add(workflow_id)
     return await run(workflow_id, Command(resume=body.answer))

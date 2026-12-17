@@ -47,7 +47,7 @@ Built so far: everything in the layout above.
 ## API (phase 3)
 - `autoflow/api.py`: `POST /workflows` (201, returns the plan) · `POST /workflows/{id}/answer` (404 unknown, 409 if not awaiting approval) · `GET /workflows/{id}` · `GET /workflows` (newest 20).
 - Endpoints are `async def`. Requests block until the graph pauses or ends; approving waits until the next pause or the end.
-- Every workflow response is `WorkflowOut` (id, request, status, plan, results, pending, error). `pending` is the interrupt payload (`kind` "plan" or "tool"), so a UI knows what it is approving. An LLM error returns 200 with status `stopped` and `error` set, not a 500.
+- Every workflow response is `WorkflowOut` (id, request, status, plan, results, pending, interrupt_id, error). `pending` is the interrupt payload (`kind` "plan" or "tool"), so a UI knows what it is approving. `POST .../answer` must echo `interrupt_id`; a stale one gets 409, so a retried or second-tab "yes" can't approve something the user never saw. An LLM error returns 200 with status `stopped` and `error` set, not a 500.
 - The lifespan runs `init_db(graph)` and `connect_tools()` at startup, and `close_tools()` and `close_db()` at shutdown. Interactive docs: `/docs`.
 - While a request is executing a workflow, the API reports status `running` (an in-process `running` set). An `asyncio.Lock` makes "check awaiting approval, then mark running" atomic, so a double-clicked answer gets 409 instead of running the plan twice. This only holds for a single uvicorn worker; multiple workers would need a Postgres advisory lock.
 

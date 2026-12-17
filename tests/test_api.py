@@ -28,8 +28,10 @@ async def create(client, request="do x") -> dict:
     return (await client.post("/workflows", json={"request": request})).json()
 
 
-async def answer(client, wid, text):
-    return await client.post(f"/workflows/{wid}/answer", json={"answer": text})
+async def answer(client, wid, text, interrupt_id=None):
+    if interrupt_id is None:
+        interrupt_id = (await client.get(f"/workflows/{wid}")).json().get("interrupt_id") or ""
+    return await client.post(f"/workflows/{wid}/answer", json={"answer": text, "interrupt_id": interrupt_id})
 
 
 async def test_create_returns_plan_awaiting_approval(client, fake):
@@ -158,3 +160,19 @@ async def test_tool_approval_round_trip(client, fake, fake_tools):
     body = (await answer(client, body["id"], "yes")).json()
     assert body["status"] == "completed" and body["pending"] is None
     assert fake_tools == [("save", {"text": "x"})]
+
+
+async def test_answer_for_a_stale_approval_is_409(client, fake, fake_tools):
+    fake.steps = ["save it"]
+    save_call = {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
+    fake.replies = [AIMessage("", tool_calls=[save_call]), AIMessage("saved")]
+    body = await create(client)
+    plan_approval = body["interrupt_id"]
+    assert plan_approval
+    body = (await answer(client, body["id"], "yes", plan_approval)).json()
+    assert body["pending"]["kind"] == "tool" and body["interrupt_id"] != plan_approval
+    # A retried "yes" meant for the plan must not approve the save it never showed.
+    r = await answer(client, body["id"], "yes", plan_approval)
+    assert r.status_code == 409
+    assert r.json() == {"detail": "That approval is out of date; reload the workflow"}
+    assert fake_tools == []
