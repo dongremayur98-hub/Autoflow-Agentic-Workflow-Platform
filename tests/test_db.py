@@ -1,8 +1,15 @@
+from uuid import uuid4
+
 import pytest
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.types import Command
 from sqlalchemy import text
 
 from autoflow.config import DATABASE_URL
 from autoflow.db import add_workflow, engine, init_db, list_workflows, pool
+from autoflow.graph import builder, graph, workflow_status
+from autoflow.state import WorkflowState
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -38,3 +45,13 @@ def test_list_workflows_respects_limit():
     for i in range(3):
         add_workflow(f"w{i}", "r")
     assert len(list_workflows(limit=2)) == 2
+
+
+def test_paused_workflow_survives_restart(fake):
+    config: RunnableConfig = {"configurable": {"thread_id": uuid4().hex}}
+    graph.invoke(WorkflowState(request="do x"), config)
+    with PostgresSaver.from_conn_string(DATABASE_URL) as fresh:
+        restarted = builder.compile(checkpointer=fresh)
+        assert workflow_status(restarted.get_state(config)) == "awaiting approval"
+        result = restarted.invoke(Command(resume="yes"), config)
+    assert result["results"] == ["result 1", "result 2"]

@@ -1,6 +1,7 @@
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import StateSnapshot
 
+from autoflow.db import checkpointer
 from autoflow.nodes import approve_node, execute_node, plan_node, route_after_approval, route_after_execute
 from autoflow.state import WorkflowState
 
@@ -15,4 +16,16 @@ builder.add_edge("plan", "approve")
 builder.add_conditional_edges("approve", route_after_approval, ["plan", "execute", END])
 builder.add_conditional_edges("execute", route_after_execute, ["execute", END])
 
-graph = builder.compile(checkpointer=InMemorySaver())
+graph = builder.compile(checkpointer=checkpointer)
+
+
+def workflow_status(snapshot: StateSnapshot) -> str:
+    if not snapshot.values:
+        return "not found"
+    if snapshot.interrupts:
+        return "awaiting approval"
+    if snapshot.next:
+        return "stopped"
+    if snapshot.values.get("decision") == "reject":
+        return "rejected"
+    return "completed"
