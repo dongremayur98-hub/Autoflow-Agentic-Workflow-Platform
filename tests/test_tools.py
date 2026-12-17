@@ -64,3 +64,20 @@ async def test_missing_env_var_names_server_and_variable(tmp_path, monkeypatch):
     path.write_text(json.dumps({"notes": {"transport": "stdio", "command": "uv", "args": [], "env": {"X": "${NOT_SET_ANYWHERE}"}}}))
     with pytest.raises(ToolServerError, match="MCP server 'notes' failed to start: environment variable NOT_SET_ANYWHERE is not set"):
         await connect_tools(path)
+
+
+async def test_approval_always_stops_trusting_a_servers_annotations(notes_config):
+    config = json.loads(notes_config.read_text())
+    config["notes"]["approval"] = "always"
+    notes_config.write_text(json.dumps(config))
+    await connect_tools(notes_config)
+    assert {t.name: is_read_only(t) for t in mcp_client.tools} == {
+        "search_notes": False, "read_note": False, "save_note": False, "delete_note": False,
+    }
+
+
+async def test_unknown_approval_policy_names_the_server(tmp_path):
+    path = tmp_path / "servers.json"
+    path.write_text(json.dumps({"notes": {"transport": "stdio", "command": "uv", "args": [], "approval": "sometimes"}}))
+    with pytest.raises(ToolServerError, match="MCP server 'notes' failed to start: unknown approval policy 'sometimes'"):
+        await connect_tools(path)

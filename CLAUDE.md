@@ -58,6 +58,7 @@ Built so far: everything in the layout above.
 - `autoflow/tools.py`: `is_read_only(tool)` reads `tool.metadata["readOnlyHint"]`; `find_tool(name)`. Always read `mcp_client.tools` at call time, so tests can swap it.
 - `mcp` is pinned to 1.x (`>=1.24,<2`) because `langchain-mcp-adapters` 0.3.2 requires it, so the notes server uses `FastMCP` and camelCase `ToolAnnotations(readOnlyHint=...)`. The fetch server runs in its own `uvx` env on mcp 2.x; the protocol is compatible.
 - The notes server's tools: `search_notes`, `read_note` (read-only), `save_note`, `delete_note` (`destructiveHint`). Notes live in the `notes` table, which the server creates on start.
+- **Threat model:** read-only tools run without asking. So a prompt-injected web page could get the model to `search_notes` and then `fetch` a URL carrying the results, and a third-party server can falsely mark a write tool read-only (MCP annotations are untrusted hints). Mitigation: set `"approval": "always"` on a server in `mcp_servers.json` to ignore its annotations and ask before every call. The default is `"annotations"`, and `fetch` deliberately keeps it for the demo.
 
 ## Testing
 - Tests swap the model with the `fake` fixture from `tests/conftest.py`; they never call a real LLM.
