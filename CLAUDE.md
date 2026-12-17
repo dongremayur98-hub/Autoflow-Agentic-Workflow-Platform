@@ -94,4 +94,6 @@ Built so far: everything in the layout above.
 - Decided against: ECC (everything-claude-code). It is too large and overlaps with superpowers.
 
 ## Phases
-0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history ✅ · 3 FastAPI ✅ · 4 MCP tools ✅ · 5 retries and recovery ✅ · 6 tests and logging
+0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history ✅ · 3 FastAPI ✅ · 4 MCP tools ✅ · 5 retries and recovery ✅ · 6 tests and logging (superseded by the upgrade roadmap)
+
+Upgrade roadmap (reliability, security, approvals, backend, observability, portfolio): `docs/superpowers/specs/2026-12-17-reliability-upgrade-roadmap.md`. Upgrade phase 2 (execution reliability) is planned in `docs/superpowers/plans/2026-12-17-upgrade-phase-2-execution-reliability.md`, not started.
