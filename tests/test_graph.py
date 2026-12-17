@@ -95,7 +95,7 @@ def test_status_not_found(graph):
 
 
 def test_status_stopped_when_step_fails(fake, graph):
-    fake.fail_on_step = True
+    fake.fail_on_step = RuntimeError
     config, _ = start(graph, "do x")
     with pytest.raises(RuntimeError):
         graph.invoke(Command(resume="yes"), config)

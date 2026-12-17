@@ -25,14 +25,14 @@ class FakeLLM:
         self.steps = steps
         self.plan_prompts: list[str] = []
         self.step_prompts: list[str] = []
-        self.fail_on_step = False
+        self.fail_on_step: type[BaseException] | None = None
 
     def with_structured_output(self, schema, **kwargs):
         return FakePlanner(self)
 
     def invoke(self, prompt):
         if self.fail_on_step:
-            raise RuntimeError("LLM unavailable")
+            raise self.fail_on_step("LLM unavailable")
         self.step_prompts.append(str(prompt))
         return AIMessage(content=f"result {len(self.step_prompts)}")
 

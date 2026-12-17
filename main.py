@@ -14,10 +14,12 @@ def config_for(workflow_id: str) -> RunnableConfig:
     return {"configurable": {"thread_id": workflow_id}}
 
 
-def drive(workflow_id: str):
+def drive(workflow_id: str, request: str | None = None):
     config = config_for(workflow_id)
-    snapshot = graph.get_state(config)
     try:
+        if request is not None:
+            graph.invoke(WorkflowState(request=request), config)
+        snapshot = graph.get_state(config)
         while snapshot.interrupts:
             print("\nProposed plan:")
             for i, step in enumerate(snapshot.interrupts[0].value["plan"], 1):
@@ -28,15 +30,19 @@ def drive(workflow_id: str):
             graph.invoke(Command(resume=answer), config)
             snapshot = graph.get_state(config)
     except (KeyboardInterrupt, EOFError):
-        print(f"\nSaved. Continue with: uv run python main.py open {workflow_id}")
-        return
+        pass
+    except Exception as e:
+        print(f"\nError: {e}")
 
+    snapshot = graph.get_state(config)
     status = workflow_status(snapshot)
-    if status != "completed":
+    if status == "awaiting approval":
+        print(f"\nSaved. Continue with: uv run python main.py open {workflow_id}")
+    elif status == "completed":
+        for step, output in zip(snapshot.values["plan"], snapshot.values["results"]):
+            print(f"\n## {step}\n{output}")
+    else:
         print(f"\nWorkflow {status}.")
-        return
-    for step, output in zip(snapshot.values["plan"], snapshot.values["results"]):
-        print(f"\n## {step}\n{output}")
 
 
 def new():
@@ -44,8 +50,7 @@ def new():
     workflow_id = uuid4().hex
     add_workflow(workflow_id, request)
     print(f"Workflow {workflow_id}")
-    graph.invoke(WorkflowState(request=request), config_for(workflow_id))
-    drive(workflow_id)
+    drive(workflow_id, request)
 
 
 def history():

@@ -22,7 +22,7 @@ An AI platform that takes a business request, plans it, gets human approval, and
 autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py api.py
 mcp_servers/notes_server.py
 main.py    # CLI entry point
-tests/     conftest.py (env vars, FakeLLM, `fake` fixture) test_graph.py test_db.py
+tests/     conftest.py (env vars, FakeLLM, `fake` fixture) test_graph.py test_db.py test_main.py
 docs/superpowers/plans/   # one plan per phase
 ```
 Built so far: config, state, prompts, nodes, graph, db, main.py, tests.
