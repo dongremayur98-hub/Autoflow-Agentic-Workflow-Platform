@@ -5,7 +5,7 @@ import pytest
 from langchain_core.tools import StructuredTool
 from sqlalchemy import text
 
-from autoflow import mcp_client
+from autoflow import execution, mcp_client
 from autoflow.db import engine
 from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
 from autoflow.tools import find_tool, is_read_only
@@ -90,3 +90,29 @@ async def test_server_side_tool_error_comes_back_as_an_error_message(notes_confi
     reply = await read.ainvoke({"type": "tool_call", "name": "read_note", "args": {"note_id": 999999}, "id": "c1"})
     assert reply.status == "error"
     assert "No note with id 999999" in str(reply.content)
+
+
+async def test_connect_hides_the_idempotency_key_from_the_llm(notes_config):
+    await connect_tools(notes_config)
+    save = find_tool("save_note")
+    assert save is not None
+    assert "save_note" in mcp_client.idempotent
+    assert "read_note" not in mcp_client.idempotent
+    assert isinstance(save.args_schema, dict)
+    assert "idempotency_key" not in save.args_schema["properties"]
+    assert "idempotency_key" not in save.args_schema.get("required", [])
+
+
+async def test_same_key_through_the_real_server_saves_once(notes_config):
+    await connect_tools(notes_config)
+    save = find_tool("save_note")
+    assert save is not None
+    title = uuid4().hex
+    call = {"type": "tool_call", "name": "save_note", "args": {"title": title, "body": "b"}, "id": "c1"}
+    key = uuid4().hex
+    first = await execution.execute_call(save, call, key, safe=False)  # type: ignore[arg-type]
+    again = await execution.execute_call(save, call, key, safe=False)  # type: ignore[arg-type]
+    assert execution.text_of(first.message.content) == execution.text_of(again.message.content)
+    async with engine.connect() as conn:
+        count = (await conn.execute(text("SELECT count(*) FROM notes WHERE title = :t"), {"t": title})).scalar()
+    assert count == 1
