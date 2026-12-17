@@ -12,7 +12,7 @@ from autoflow.execution import execute_call, stored_message
 from autoflow.policy import check_call
 from autoflow.prompts import EXECUTOR_PROMPT, FINISH_PROMPT, MALFORMED_PROMPT, PLANNER_PROMPT, REVISION_PROMPT
 from autoflow.state import Plan, WorkflowState
-from autoflow.tools import find_tool, is_read_only, is_safe_to_repeat
+from autoflow.tools import find_tool, is_egress, is_read_only, is_safe_to_repeat, is_untrusted
 
 MAX_TOOL_ROUNDS = 6
 MAX_PLAN_STEPS = 10
@@ -37,10 +37,24 @@ def unanswered_calls(state: WorkflowState, message: AIMessage) -> list[tuple[int
     return [(i, c) for i, c in enumerate(message.tool_calls) if (c["id"] or "") not in answered]
 
 
-def needs_approval(call: ToolCall) -> bool:
-    tool = find_tool(call["name"])
-    # An unknown tool is refused in tools_node, so asking a human about it would only show them noise.
-    return tool is not None and not is_read_only(tool)
+WRITE_REASON = "writes or changes data"
+EGRESS_REASON = "can send data out, and untrusted content is already in this workflow"
+
+
+def approval_reasons(message: AIMessage, tainted: bool) -> list[tuple[ToolCall, str]]:
+    found = []
+    for call in message.tool_calls:
+        tool = find_tool(call["name"])
+        # An unknown tool is refused in tools_node, so asking a human about it would only show them noise.
+        if tool is None:
+            continue
+        if not is_read_only(tool):
+            found.append((call, WRITE_REASON))
+        elif tainted and is_egress(tool):
+            found.append((call, EGRESS_REASON))
+        # Calls run in order, so an untrusted result only taints the calls after it.
+        tainted = tainted or is_untrusted(tool)
+    return found
 
 
 MODEL_OUTPUT_ERRORS = ("tool_use_failed", "json_validate_failed")
@@ -158,8 +172,9 @@ async def execute_node(state: WorkflowState) -> dict:
 
 def approve_tools_node(state: WorkflowState) -> dict:
     message = last_ai_message(state)
-    pending = [c for c in message.tool_calls if needs_approval(c)] if message else []
-    calls = [{"name": c["name"], "args": c["args"]} for c in pending]
+    asking = approval_reasons(message, state.tainted) if message else []
+    pending = [c for c, _ in asking]
+    calls = [{"name": c["name"], "args": c["args"], "why": why} for c, why in asking]
     answer = str(interrupt({"kind": "tool", "tool_calls": calls})).strip()
     if answer.lower() in ("yes", "y"):
         return {}
@@ -177,6 +192,7 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
         return {}
     workflow_id = thread_id(config)
     done = []
+    tainted = False
     for index, call in unanswered_calls(state, message):
         tool = find_tool(call["name"])
         if tool is None:
@@ -200,6 +216,7 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
         action = ledger.next_action(row, created, safe)
         if action == "reuse":
             done.append(stored_message(row, call))
+            tainted = tainted or is_untrusted(tool)
             continue
         if action == "reconcile":
             error = row.error or "The run stopped before the result was recorded."
@@ -210,10 +227,12 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
             result = await execute_call(tool, call, key, safe)
             if result.status != ledger.OUTCOME_UNKNOWN:
                 done.append(result.message)
+                tainted = tainted or is_untrusted(tool)
                 continue
         # Later calls in the batch simply run after the human's decision; the LLM does not see the answer first.
-        return {"messages": done, "outcome": "needs_reconciliation", "error": f"{call['name']} may or may not have run"}
-    return {"messages": done}
+        update = {"messages": done, "outcome": "needs_reconciliation", "error": f"{call['name']} may or may not have run"}
+        return update | {"tainted": True} if tainted else update
+    return {"messages": done, "tainted": True} if tainted else {"messages": done}
 
 
 def reconcile_answer(answer: str) -> tuple[str, str] | None:
@@ -260,7 +279,7 @@ def route_after_execute(state: WorkflowState) -> str:
         return END
     message = state.messages[-1] if state.messages else None
     if isinstance(message, AIMessage) and message.tool_calls:
-        return "approve_tools" if any(needs_approval(c) for c in message.tool_calls) else "tools"
+        return "approve_tools" if approval_reasons(message, state.tainted) else "tools"
     if state.messages:
         return "execute"
     return "execute" if len(state.results) < len(state.plan) else END

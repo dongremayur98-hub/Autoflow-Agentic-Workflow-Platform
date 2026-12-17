@@ -359,7 +359,10 @@ async def test_write_tool_pauses_with_only_pending_calls(fake, fake_tools, graph
     fake.steps = ["save it"]
     fake.replies = [calls(tc("lookup", {"q": "a"}, "1"), tc("save", {"text": "x"}, "2"))]
     _, result = await approved(graph)
-    assert result["__interrupt__"][0].value == {"kind": "tool", "tool_calls": [{"name": "save", "args": {"text": "x"}}]}
+    assert result["__interrupt__"][0].value == {
+        "kind": "tool",
+        "tool_calls": [{"name": "save", "args": {"text": "x"}, "why": "writes or changes data"}],
+    }
     assert fake_tools == []
 
 
@@ -773,3 +776,114 @@ async def test_secret_in_a_mistyped_arg_is_not_leaked(fake, fake_tools, monkeypa
     [event] = await audit.events("tool_refused")
     assert "sk-SECRET-123" not in str(error.content) and "sk-SECRET-123" not in str(event.detail)
     assert str(error.content).startswith("Refused: Invalid arguments")
+
+
+EGRESS_WHY = "can send data out, and untrusted content is already in this workflow"
+
+
+@pytest.fixture
+def taint_tools(fake_tools):
+    sent: list[str] = []
+
+    def untrusted_read() -> str:
+        """Reads the web."""
+        return "page text"
+
+    def private_read() -> str:
+        """Reads private data."""
+        return "secret"
+
+    def send(text: str) -> str:
+        """Sends data out."""
+        sent.append(text)
+        return "sent"
+
+    web = ToolPolicy(klass="read", untrusted=True, egress=True)
+    out = ToolPolicy(klass="read", egress=True)
+    autoflow.mcp_client.tools.extend(
+        [
+            StructuredTool.from_function(untrusted_read, metadata={"policy": web, "readOnlyHint": True}),
+            StructuredTool.from_function(private_read, metadata={"policy": ToolPolicy(klass="read"), "readOnlyHint": True}),
+            StructuredTool.from_function(send, metadata={"policy": out, "readOnlyHint": True}),
+        ]
+    )
+    return sent
+
+
+async def test_first_untrusted_call_runs_without_approval(fake, taint_tools, graph):
+    fake.steps = ["read"]
+    fake.replies = [calls(tc("untrusted_read", {}, "1")), AIMessage("done")]
+    config, result = await approved(graph)
+    assert "__interrupt__" not in result
+    assert result["tainted"] is True
+
+
+async def test_egress_call_after_untrusted_output_needs_approval(fake, taint_tools, graph):
+    fake.steps = ["send"]
+    fake.replies = [calls(tc("untrusted_read", {}, "1")), calls(tc("send", {"text": "x"}, "2")), AIMessage("done")]
+    _, result = await approved(graph)
+    assert result["__interrupt__"][0].value == {
+        "kind": "tool",
+        "tool_calls": [{"name": "send", "args": {"text": "x"}, "why": EGRESS_WHY}],
+    }
+    assert taint_tools == []
+
+
+async def test_egress_call_without_taint_runs_freely(fake, taint_tools, graph):
+    fake.steps = ["send"]
+    fake.replies = [calls(tc("send", {"text": "x"}, "1")), AIMessage("done")]
+    _, result = await approved(graph)
+    assert "__interrupt__" not in result
+    assert taint_tools == ["x"]
+
+
+async def test_taint_persists_into_the_next_step(fake, taint_tools, graph):
+    fake.replies = [
+        calls(tc("untrusted_read", {}, "1")),
+        AIMessage("step 1 done"),
+        calls(tc("send", {"text": "x"}, "2")),
+        AIMessage("step 2 done"),
+    ]
+    _, result = await approved(graph)
+    assert result["__interrupt__"][0].value["tool_calls"][0]["why"] == EGRESS_WHY
+    assert taint_tools == []
+
+
+async def test_untrusted_then_egress_in_one_batch_asks_for_the_second_only(fake, taint_tools, graph):
+    fake.steps = ["send"]
+    fake.replies = [calls(tc("untrusted_read", {}, "1"), tc("send", {"text": "x"}, "2")), AIMessage("done")]
+    _, result = await approved(graph)
+    assert [c["name"] for c in result["__interrupt__"][0].value["tool_calls"]] == ["send"]
+
+
+async def test_egress_before_untrusted_in_one_batch_runs_freely(fake, taint_tools, graph):
+    fake.steps = ["send"]
+    fake.replies = [calls(tc("send", {"text": "x"}, "1"), tc("untrusted_read", {}, "2")), AIMessage("done")]
+    _, result = await approved(graph)
+    assert "__interrupt__" not in result
+    assert taint_tools == ["x"]
+
+
+async def test_read_only_non_egress_call_after_taint_runs_freely(fake, taint_tools, graph):
+    fake.steps = ["read"]
+    fake.replies = [calls(tc("untrusted_read", {}, "1")), calls(tc("private_read", {}, "2")), AIMessage("done")]
+    _, result = await approved(graph)
+    assert "__interrupt__" not in result
+    assert result["results"] == ["done"]
+
+
+async def test_write_that_is_also_egress_gets_the_write_reason(fake, taint_tools, graph):
+    both = ToolPolicy(klass="write", egress=True)
+    autoflow.mcp_client.tools.append(StructuredTool.from_function(lambda: "ok", name="post", description="Posts.", metadata={"policy": both}))
+    fake.steps = ["post"]
+    fake.replies = [calls(tc("untrusted_read", {}, "1")), calls(tc("post", {}, "2"))]
+    _, result = await approved(graph)
+    assert result["__interrupt__"][0].value["tool_calls"][0]["why"] == "writes or changes data"
+
+
+async def test_reused_untrusted_result_still_taints(fake, taint_tools, crash_once, graph):
+    batch = [tc("untrusted_read", {}, "1"), tc("crash", {}, "2")]
+    config = await stop_in_tool_batch(fake, graph, crash_once, batch)
+    assert (await graph.aget_state(config)).values["tainted"] is False
+    await graph.ainvoke(None, config)
+    assert (await graph.aget_state(config)).values["tainted"] is True

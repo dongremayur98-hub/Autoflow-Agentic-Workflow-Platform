@@ -21,3 +21,4 @@ class WorkflowState(BaseModel):
     tool_rounds: int = 0
     outcome: Literal["", "failed", "needs_reconciliation"] = ""
     error: str = ""
+    tainted: bool = False  # untrusted content has entered this workflow; never reset

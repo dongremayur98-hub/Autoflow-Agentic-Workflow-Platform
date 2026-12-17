@@ -166,7 +166,7 @@ async def test_tool_approval_round_trip(client, fake, fake_tools):
     assert body["pending"]["kind"] == "plan"
     body = (await answer(client, body["id"], "yes")).json()
     assert body["status"] == "awaiting approval"
-    assert body["pending"] == {"kind": "tool", "tool_calls": [{"name": "save", "args": {"text": "x"}}]}
+    assert body["pending"] == {"kind": "tool", "tool_calls": [{"name": "save", "args": {"text": "x"}, "why": "writes or changes data"}]}
     body = (await answer(client, body["id"], "yes")).json()
     assert body["status"] == "completed" and body["pending"] is None
     assert fake_tools == [("save", {"text": "x"})]
