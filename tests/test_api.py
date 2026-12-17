@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from langchain_core.messages import AIMessage
 from sqlalchemy import text
 
 from autoflow.api import app
@@ -143,3 +144,17 @@ async def test_running_workflow_reads_as_running(client, wid, fake, monkeypatch)
     release.set()
     assert (one, listed) == ("running", "running")
     assert (await first).json()["status"] == "completed"
+
+
+async def test_tool_approval_round_trip(client, fake, fake_tools):
+    fake.steps = ["save it"]
+    save_call = {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
+    fake.replies = [AIMessage("", tool_calls=[save_call]), AIMessage("saved")]
+    body = await create(client)
+    assert body["pending"]["kind"] == "plan"
+    body = (await answer(client, body["id"], "yes")).json()
+    assert body["status"] == "awaiting approval"
+    assert body["pending"] == {"kind": "tool", "tool_calls": [{"name": "save", "args": {"text": "x"}}]}
+    body = (await answer(client, body["id"], "yes")).json()
+    assert body["status"] == "completed" and body["pending"] is None
+    assert fake_tools == [("save", {"text": "x"})]

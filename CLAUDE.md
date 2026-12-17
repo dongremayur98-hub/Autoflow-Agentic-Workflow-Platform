@@ -13,54 +13,75 @@ An AI platform that takes a business request, plans it, gets human approval, and
 - **Structured output:** `llm.with_structured_output(Model, method="json_schema")`. Groq's default tool-calling mode can return `None` with gpt-oss. Check for `None` with an `if`, not `assert`.
 - **Config:** read secrets and settings from `.env` with python-dotenv. Keep `.env.example` in sync when adding a variable.
 - **DB:** SQLAlchemy 2.x with the psycopg 3 driver. `DATABASE_URL` in `.env` is `postgresql://...`; change it to `postgresql+psycopg://` for SQLAlchemy.
-- **No side effects at import:** importing a module must not create tables, seed data, or start an `input()` loop.
+- **No side effects at import:** importing a module must not create tables, seed data, open connections, start MCP servers, or start an `input()` loop.
+- **Async everywhere:** db, nodes, graph calls (`ainvoke`/`aget_state`), API endpoints and the CLI (`asyncio.run`). Never call blocking I/O from async code.
 - **The graph is built once** in `autoflow/graph.py` and imported by the entry points: `main.py` (CLI) and `autoflow/api.py` (FastAPI).
 - Every workflow uses its own `thread_id` (the workflow id). Never hard-code one.
 
 ## Layout (target)
 ```
 autoflow/  __init__.py config.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py api.py
-mcp_servers/notes_server.py
+mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
+mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
-tests/     conftest.py (env vars, FakeLLM, `fake` and `database` fixtures) test_graph.py test_db.py test_main.py test_api.py
+tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `database`, `anyio_backend`) test_graph.py test_db.py test_main.py test_api.py test_tools.py test_notes_server.py
+docs/superpowers/specs/   # design docs
 docs/superpowers/plans/   # one plan per phase
 ```
-Built so far: config, state, prompts, nodes, graph, db, api, main.py, tests.
+Built so far: everything in the layout above.
 
-## Graph (phase 1)
-`plan → approve → execute (loops once per step) → END`. `approve` pauses with `interrupt({"request", "plan"})`; resume with `Command(resume=answer)`: `yes`/`y` runs, `no`/`n` ends, any other text is feedback and goes back to `plan`.
+## Graph (phases 1 and 4)
+`plan → approve_plan → execute ⇄ (approve_tools →) tools`; `execute` moves to the next step or `END` when a step's reply has no tool calls.
+- `approve_plan` pauses with `interrupt({"kind": "plan", "request", "plan"})`: `yes`/`y` runs, `no`/`n` ends, any other text is feedback and goes back to `plan`.
+- `execute` calls the LLM with the MCP tools bound. The step's tool conversation lives in `state.messages` (`add_messages` reducer) and is cleared with `RemoveMessage(REMOVE_ALL_MESSAGES)` when the step ends. After `MAX_TOOL_ROUNDS = 6` it must answer without tools.
+- A tool call needs approval unless its MCP annotations say `readOnlyHint: true` (missing annotations ⇒ approval). `approve_tools` pauses with `interrupt({"kind": "tool", "tool_calls": [{"name", "args"}]})` listing only those calls. `yes`/`y` runs them; anything else becomes a `ToolMessage` telling the LLM it was denied, not to retry, and to say so in its result. Read-only calls in the same batch still run.
+- `tools` turns unknown tools and tool exceptions into error `ToolMessage`s; a tool failure never stops the workflow.
+- The planner prompt lists the available tools. `config_for()` sets `recursion_limit=100`, because each tool round is two graph steps.
 
 ## Persistence (phase 2)
-- `autoflow/db.py` owns Postgres: the SQLAlchemy `engine` and `workflows` table (id = thread_id, request, created_at), a psycopg `pool` created with `open=False`, and `checkpointer = PostgresSaver(pool)`.
-- `init_db()` opens the pool and creates tables; only entry points call it. It tries one plain connection first, so a stopped Postgres fails fast with no pool retry spam.
-- Workflow status is never stored. `workflow_status(graph.get_state(config))` in `graph.py` derives it: not found / awaiting approval / stopped / rejected / completed.
+- `autoflow/db.py` owns Postgres: the async SQLAlchemy `engine` and `workflows` table (id = thread_id, request, created_at) and a psycopg `AsyncConnectionPool` created with `open=False`.
+- `await init_db(graph)` opens the pool, creates tables, and attaches `AsyncPostgresSaver(pool)` as `graph.checkpointer` (the saver binds to the running event loop, so it can't be created at import). Only entry points call it; `await close_db()` closes the pool and engine. It tries one plain connection first, so a stopped Postgres fails fast with no pool retry spam.
+- Workflow status is never stored. `workflow_status(await graph.aget_state(config))` in `graph.py` derives it: not found / awaiting approval / stopped / rejected / completed.
 - `config_for(workflow_id)` in `graph.py` builds the `thread_id` config; both entry points use it.
 
 ## API (phase 3)
 - `autoflow/api.py`: `POST /workflows` (201, returns the plan) · `POST /workflows/{id}/answer` (404 unknown, 409 if not awaiting approval) · `GET /workflows/{id}` · `GET /workflows` (newest 20).
-- Endpoints are plain `def` (FastAPI runs them in a threadpool), so the sync graph is used as is. Requests block until the graph pauses or ends; approving waits for every step.
-- Every workflow response is `WorkflowOut` (id, request, status, plan, results, error). An LLM error returns 200 with status `stopped` and `error` set, not a 500.
-- The lifespan calls `init_db()` at startup and `pool.close()` at shutdown. Interactive docs: `/docs`.
-- While a request is executing a workflow, the API reports status `running` (an in-process `running` set). A `threading.Lock` makes "check awaiting approval, then mark running" atomic, so a double-clicked answer gets 409 instead of running the plan twice. This only holds for a single uvicorn worker; multiple workers would need a Postgres advisory lock.
+- Endpoints are `async def`. Requests block until the graph pauses or ends; approving waits until the next pause or the end.
+- Every workflow response is `WorkflowOut` (id, request, status, plan, results, pending, error). `pending` is the interrupt payload (`kind` "plan" or "tool"), so a UI knows what it is approving. An LLM error returns 200 with status `stopped` and `error` set, not a 500.
+- The lifespan runs `init_db(graph)` and `connect_tools()` at startup, and `close_tools()` and `close_db()` at shutdown. Interactive docs: `/docs`.
+- While a request is executing a workflow, the API reports status `running` (an in-process `running` set). An `asyncio.Lock` makes "check awaiting approval, then mark running" atomic, so a double-clicked answer gets 409 instead of running the plan twice. This only holds for a single uvicorn worker; multiple workers would need a Postgres advisory lock.
+
+## MCP tools (phase 4)
+- `mcp_servers.json` lists stdio servers in `MultiServerMCPClient` format: `notes` (ours) and `fetch` (official, run with `uvx mcp-server-fetch`, downloaded on first use).
+- `autoflow/mcp_client.py`: `connect_tools()` opens one long-lived session per server and fills the module-level `tools` list; `close_tools()` closes them. A server that can't start raises `ToolServerError` naming it. The CLI prints one line; the API fails at startup. `main.py history` doesn't start servers.
+- A server gets only the env vars listed under its `env` (`${VAR}` is expanded; a missing var fails fast). Secrets like `GROQ_API_KEY` never reach third-party servers. Servers run with the repo root as `cwd`.
+- `autoflow/tools.py`: `is_read_only(tool)` reads `tool.metadata["readOnlyHint"]`; `find_tool(name)`. Always read `mcp_client.tools` at call time, so tests can swap it.
+- `mcp` is pinned to 1.x (`>=1.24,<2`) because `langchain-mcp-adapters` 0.3.2 requires it, so the notes server uses `FastMCP` and camelCase `ToolAnnotations(readOnlyHint=...)`. The fetch server runs in its own `uvx` env on mcp 2.x; the protocol is compatible.
+- The notes server's tools: `search_notes`, `read_note` (read-only), `save_note`, `delete_note` (`destructiveHint`). Notes live in the `notes` table, which the server creates on start.
 
 ## Testing
 - Tests swap the model with the `fake` fixture from `tests/conftest.py`; they never call a real LLM.
 - Graph logic tests compile `builder` with `InMemorySaver`; `tests/test_db.py` uses Postgres.
 - Tests need Postgres running and the `autoflow_test` database; conftest forces `DATABASE_URL` to it, so tests never touch `autoflow`.
 - `[tool.pytest.ini_options] pythonpath = ["."]` lets tests import `autoflow` without installing it.
-- A psycopg pool can't be reopened once closed: the session-scoped `database` fixture in conftest is the only place tests open and close it. API tests use `TestClient(app)` without `with`, so the lifespan doesn't run.
+- Async tests use anyio's pytest plugin (`pytestmark = pytest.mark.anyio`). The session-scoped `anyio_backend` keeps one event loop for the whole run, because the async pool is bound to the loop that opened it.
+- A psycopg pool can't be reopened once closed: the session-scoped `database` fixture in conftest is the only place tests open and close it. Tests that call `main.run()` must stub `init_db`/`close_db`.
+- API tests use `httpx.AsyncClient(transport=ASGITransport(app=app))`, which skips the lifespan and shares the test's loop (not `TestClient`, which runs its own loop).
+- `fake_tools` swaps `mcp_client.tools` for `lookup` (read-only), `save` (no annotations) and `boom` (raises). `FakeLLM.replies` scripts tool-call replies. `tests/test_tools.py` starts the real notes server over stdio against `autoflow_test`.
+- Simulate Ctrl-C in async tests by cancelling the task (that's what `asyncio.run` does), not by raising `KeyboardInterrupt` inside a task.
 
 ## Commands
 - Install a dependency: `uv add <pkg>`
 - Run the CLI: `uv run python main.py` (new workflow) · `main.py history` · `main.py open <id>`
 - Run the API: `uv run uvicorn autoflow.api:app --reload`, then open http://127.0.0.1:8000/docs
+- MCP servers start automatically with `new`, `open` and the API; the fetch server needs `uvx` (ships with uv) and network on first run.
 - Tests: `uv run pytest`
 - Type check: `uv run pyright`
 - Postgres (Homebrew): `brew services start|stop postgresql@16`; database `autoflow`; test database `autoflow_test` (`createdb autoflow_test` once)
 
 ## Dependencies
-- Runtime: langchain, langgraph, langchain-groq, pydantic, python-dotenv, sqlalchemy, psycopg[binary,pool], langgraph-checkpoint-postgres, fastapi, uvicorn
-- Dev: pytest, pyright (configured under `[tool.pyright]` in pyproject.toml to use `.venv`)
+- Runtime: langchain, langgraph, langchain-groq, pydantic, python-dotenv, sqlalchemy[asyncio], psycopg[binary,pool], langgraph-checkpoint-postgres, fastapi, uvicorn, mcp (1.x), langchain-mcp-adapters
+- Dev: pytest, pyright (configured under `[tool.pyright]` in pyproject.toml to use `.venv`); httpx and anyio come in transitively
 
 ## Claude Code plugins (project scope, in `.claude/settings.json`)
 - **context7:** look up current LangChain/LangGraph/FastAPI docs before writing code against them; these APIs change often.
@@ -69,4 +90,4 @@ Built so far: config, state, prompts, nodes, graph, db, api, main.py, tests.
 - Decided against: ECC (everything-claude-code). It is too large and overlaps with superpowers.
 
 ## Phases
-0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history ✅ · 3 FastAPI ✅ · 4 MCP tools · 5 retries and recovery · 6 tests and logging
+0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history ✅ · 3 FastAPI ✅ · 4 MCP tools ✅ · 5 retries and recovery · 6 tests and logging

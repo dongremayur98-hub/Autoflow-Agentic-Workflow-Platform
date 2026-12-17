@@ -15,17 +15,18 @@ A reviewer rejected this earlier plan:
 Their feedback: {feedback}
 Write a new plan that addresses the feedback."""
 
-EXECUTOR_PROMPT = """You are carrying out one step of a business workflow.
+EXECUTOR_PROMPT = """You are carrying out ONE step of a business workflow. Other steps are handled separately.
 
-Overall request: {request}
+Overall request, for context only: {request}
 
 Results of earlier steps:
 {previous}
 
 Current step: {step}
 
-Do this step now. Use the tools when they help.
-When the step is done, reply with its result only."""
+Do only the current step, not the work of other steps. Use tools only when this step needs them.
+When the step is done, reply in plain text with its result: what you found or produced,
+including any content that later steps will need."""
 
 FINISH_PROMPT = """You have used your tool budget for this step.
 Reply now with the step's result from what you have."""

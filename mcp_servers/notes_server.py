@@ -11,7 +11,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 load_dotenv()
 
 engine = create_engine(os.environ["DATABASE_URL"].replace("postgresql://", "postgresql+psycopg://", 1))
-mcp = FastMCP("notes")
+mcp = FastMCP("notes", log_level="WARNING")
 
 
 class Base(DeclarativeBase):

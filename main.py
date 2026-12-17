@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 import threading
 from uuid import uuid4
@@ -8,6 +9,7 @@ from psycopg import OperationalError
 
 from autoflow.db import add_workflow, close_db, init_db, list_workflows
 from autoflow.graph import config_for, graph, workflow_status
+from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
 from autoflow.state import WorkflowState
 
 
@@ -35,6 +37,18 @@ async def ask(prompt: str) -> str:
     return await answer
 
 
+def show_pending(pending: dict) -> str:
+    if pending["kind"] == "tool":
+        print("\nThe workflow wants to run:")
+        for call in pending["tool_calls"]:
+            print(f"  {call['name']}({json.dumps(call['args'])})")
+        return "\nAllow? (yes / or say why not)\n> "
+    print("\nProposed plan:")
+    for i, step in enumerate(pending["plan"], 1):
+        print(f"  {i}. {step}")
+    return "\nApprove? (yes / no / or type changes)\n> "
+
+
 async def drive(workflow_id: str, request: str | None = None):
     config = config_for(workflow_id)
     try:
@@ -42,12 +56,10 @@ async def drive(workflow_id: str, request: str | None = None):
             await graph.ainvoke(WorkflowState(request=request), config)
         snapshot = await graph.aget_state(config)
         while snapshot.interrupts:
-            print("\nProposed plan:")
-            for i, step in enumerate(snapshot.interrupts[0].value["plan"], 1):
-                print(f"  {i}. {step}")
+            prompt = show_pending(snapshot.interrupts[0].value)
             answer = ""
             while not answer:
-                answer = (await ask("\nApprove? (yes / no / or type changes)\n> ")).strip()
+                answer = (await ask(prompt)).strip()
             await graph.ainvoke(Command(resume=answer), config)
             snapshot = await graph.aget_state(config)
     except (KeyboardInterrupt, EOFError):
@@ -99,10 +111,12 @@ async def run(args: list[str]) -> int:
     try:
         await init_db(graph)
         if not args:
+            await connect_tools()
             await new()
         elif args[0] == "history":
             await history()
         elif args[0] == "open" and len(args) == 2:
+            await connect_tools()
             await open_workflow(args[1])
         else:
             print("Usage: uv run python main.py [history | open <id>]")
@@ -110,9 +124,13 @@ async def run(args: list[str]) -> int:
     except OperationalError:
         print("Can't reach Postgres. Start it with: brew services start postgresql@16")
         return 1
+    except ToolServerError as e:
+        print(f"Can't start an MCP server: {e}")
+        return 1
     except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
         print("\nCancelled.")
     finally:
+        await close_tools()
         await close_db()
     return 0
 

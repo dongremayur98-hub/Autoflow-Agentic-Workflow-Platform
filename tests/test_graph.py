@@ -157,7 +157,11 @@ async def test_denied_write_tool_tells_llm_and_read_only_still_runs(fake, fake_t
     result = await graph.ainvoke(Command(resume="not now"), config)
     assert fake_tools == [("lookup", {"q": "a"})]
     denial = next(m for m in tool_messages(fake) if m.tool_call_id == "2")
-    assert denial.content == "Denied by the user: not now" and denial.status == "error"
+    assert denial.content == (
+        "Denied by the user: not now. Don't try this action again. "
+        "Finish the step without it and say in your result that it wasn't done."
+    )
+    assert denial.status == "error"
     assert result["results"] == ["did not save"]
 
 

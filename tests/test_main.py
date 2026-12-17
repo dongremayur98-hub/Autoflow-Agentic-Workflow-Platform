@@ -3,10 +3,12 @@ import time
 from uuid import uuid4
 
 import pytest
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 import main
 from autoflow.graph import builder
+from autoflow.mcp_client import ToolServerError
 
 pytestmark = pytest.mark.anyio
 
@@ -82,3 +84,31 @@ async def test_ask_passes_input_errors_through_even_if_the_loop_is_slow(monkeypa
     time.sleep(0.2)
     with pytest.raises(EOFError):
         await asyncio.wait_for(task, 2)
+
+
+async def test_tool_approval_is_shown_and_answered(fake, fake_tools, monkeypatch, capsys):
+    fake.steps = ["save it"]
+    save_call = {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
+    fake.replies = [AIMessage("", tool_calls=[save_call]), AIMessage("saved")]
+    answers(monkeypatch, "yes", "yes")
+    await main.drive(uuid4().hex, request="do x")
+    out = capsys.readouterr().out
+    assert "The workflow wants to run:" in out
+    assert '  save({"text": "x"})' in out
+    assert "## save it\nsaved" in out
+
+
+async def test_unstartable_mcp_server_prints_one_line(monkeypatch, capsys):
+    async def nothing(*args):
+        pass
+
+    async def broken():
+        raise ToolServerError("broken", "boom")
+
+    # The session-wide pool must stay open, so the database calls are stubbed out here.
+    monkeypatch.setattr(main, "init_db", nothing)
+    monkeypatch.setattr(main, "close_db", nothing)
+    monkeypatch.setattr(main, "connect_tools", broken)
+    assert await main.run([]) == 1
+    out = capsys.readouterr().out
+    assert out.strip() == "Can't start an MCP server: MCP server 'broken' failed to start: boom"

@@ -10,6 +10,7 @@ from pydantic import BaseModel, StringConstraints
 
 from autoflow.db import add_workflow, close_db, init_db, list_workflows
 from autoflow.graph import config_for, graph, workflow_status
+from autoflow.mcp_client import close_tools, connect_tools
 from autoflow.state import WorkflowState
 
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -29,6 +30,7 @@ class WorkflowOut(BaseModel):
     status: str
     plan: list[str]
     results: list[str]
+    pending: dict | None = None
     error: str | None = None
 
 
@@ -42,7 +44,9 @@ class WorkflowSummary(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db(graph)
+    await connect_tools()
     yield
+    await close_tools()
     await close_db()
 
 
@@ -65,6 +69,7 @@ async def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOu
         status=status_of(workflow_id, snapshot),
         plan=snapshot.values.get("plan", []),
         results=snapshot.values.get("results", []),
+        pending=snapshot.interrupts[0].value if snapshot.interrupts else None,
         error=error,
     )
 

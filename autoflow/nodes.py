@@ -78,7 +78,11 @@ def approve_tools_node(state: WorkflowState) -> dict:
     answer = str(interrupt({"kind": "tool", "tool_calls": calls})).strip()
     if answer.lower() in ("yes", "y"):
         return {}
-    denied = f"Denied by the user: {answer}"
+    # Small models retry a denied call unless told not to, which would ask the user the same thing twice.
+    denied = (
+        f"Denied by the user: {answer}. Don't try this action again. "
+        "Finish the step without it and say in your result that it wasn't done."
+    )
     return {"messages": [ToolMessage(denied, tool_call_id=c["id"] or "", name=c["name"], status="error") for c in pending]}
 
 
