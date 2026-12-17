@@ -209,7 +209,6 @@ mcp_servers/notes_server.py   a standalone MCP server: search, read, save and de
 migrations/                   Alembic migrations
 main.py                       CLI
 tests/                        pytest suite
-docs/superpowers/             design specs and one plan per phase
 ```
 
 ## Known limits
@@ -237,5 +236,3 @@ docs/superpowers/             design specs and one plan per phase
 | Backend and database | Background worker with leases, `202` and polling, `Idempotency-Key`, stored lifecycle status | Planned |
 | Observability | Structured logs with redaction, run events, token usage, health checks, failure tests | Planned |
 | Production readiness | Docker and Compose, CI (ruff, pyright, pytest, migration drift), architecture docs | Planned |
-
-The full plan, including the design decisions and acceptance criteria for each phase, is in [`docs/superpowers/specs/2026-12-17-reliability-upgrade-roadmap.md`](docs/superpowers/specs/2026-12-17-reliability-upgrade-roadmap.md).

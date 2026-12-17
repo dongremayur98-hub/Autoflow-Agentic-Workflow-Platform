@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local AI-assistant setup and working notes (kept out of the repo)
+CLAUDE.md
+.claude/
+docs/superpowers/
