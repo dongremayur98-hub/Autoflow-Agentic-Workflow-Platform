@@ -30,11 +30,13 @@ async def create(
         row = (await s.execute(stmt)).scalar_one_or_none()
         if row is not None:
             return row, True
+        if idempotency_key is None:
+            raise ValueError(f"Workflow id {workflow_id} already exists")
         existing = await s.scalar(
             select(Workflow).where(Workflow.owner_actor_id == owner_actor_id, Workflow.idempotency_key == idempotency_key)
         )
+        # Nothing under this key means the clash was on the id alone.
         if existing is None:
-            # The conflict was on the primary key, not on the idempotency key.
             raise ValueError(f"Workflow id {workflow_id} already exists")
         return existing, False
 

@@ -103,3 +103,24 @@ async def test_list_filters_by_status_owner_and_offset():
     assert [w.id for w in await workflows.list_workflows(owner_actor_id=a.id)] == ["w1", "w0"]
     assert [w.id for w in await workflows.list_workflows(status=workflows.COMPLETED)] == ["w0"]
     assert [w.id for w in await workflows.list_workflows(limit=1, offset=1)] == ["w1"]
+
+
+async def test_duplicate_id_with_null_key_raises():
+    await workflows.create("w1", "x")
+    with pytest.raises(ValueError):
+        await workflows.create("w1", "x")
+
+
+async def test_duplicate_id_with_different_key_raises():
+    a, _ = await auth.create_actor("a", "requester")
+    await workflows.create("w1", "x", a.id, "k1")
+    with pytest.raises(ValueError):
+        await workflows.create("w1", "x", a.id, "k2")
+
+
+async def test_keyless_rows_are_never_returned_for_a_keyed_create():
+    a, _ = await auth.create_actor("a", "requester")
+    await workflows.create("w1", "x", a.id)
+    await workflows.create("w2", "x", a.id)
+    with pytest.raises(ValueError):
+        await workflows.create("w1", "x", a.id, "k")

@@ -5,9 +5,8 @@ from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage
 from sqlalchemy import text
 
-from autoflow import approvals, audit
+from autoflow import approvals, audit, workflows
 from autoflow.api import app
-from autoflow import workflows
 from autoflow.db import engine
 
 pytestmark = pytest.mark.anyio
