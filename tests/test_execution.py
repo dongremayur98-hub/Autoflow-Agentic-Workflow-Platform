@@ -13,6 +13,7 @@ import autoflow.config
 from autoflow import execution, ledger, mcp_client
 from autoflow.db import ToolExecution, engine
 from autoflow.execution import classify, execute_call, stored_message
+from autoflow.policy import ToolPolicy, shape_output
 from autoflow.tools import find_tool, is_safe_to_repeat
 
 pytestmark = pytest.mark.anyio
@@ -133,6 +134,7 @@ async def test_permanent_error_is_not_retried(ledger_tools, monkeypatch):
 
 class ErrorSpy:
     name = "reports"
+    metadata = None
 
     def __init__(self):
         self.invocations = 0
@@ -191,6 +193,7 @@ async def test_timeout_of_idempotent_write_is_retried_with_the_same_key(ledger_t
 class Spy:
     def __init__(self, name: str):
         self.name = name
+        self.metadata = None
         self.seen: list[dict] = []
 
     async def ainvoke(self, call):
@@ -249,3 +252,73 @@ async def test_ledger_failure_after_a_successful_call_propagates(ledger_tools, m
     with pytest.raises(RuntimeError, match="database down"):
         await run("lookup", {"q": "a"}, "k1", True)
     assert ledger_tools.invocations["lookup"] == 1
+
+
+def policy_tool(monkeypatch, output, policy, delay=0.0):
+    async def emit() -> str:
+        await asyncio.sleep(delay)
+        return output
+
+    tool = StructuredTool.from_function(
+        coroutine=emit, name="emit", description="Emit.", metadata={"policy": policy, "readOnlyHint": True},
+    )
+    monkeypatch.setattr(mcp_client, "tools", [tool])
+    return tool
+
+
+async def run_policy(tool, key="p1"):
+    call = {"type": "tool_call", "name": "emit", "args": {}, "id": "call_1"}
+    await ledger.begin(key, "w1", 0, "emit", {}, False)
+    return call, await execute_call(tool, cast(dict, call), key, True)  # type: ignore[arg-type]
+
+
+async def test_output_over_cap_is_truncated_and_marked(ledger_tools, monkeypatch):
+    tool = policy_tool(monkeypatch, "x" * 50, ToolPolicy(klass="read", max_output_bytes=10))
+    _, result = await run_policy(tool)
+    assert result.message.content == "x" * 10 + "\n[output truncated at 10 bytes]"
+
+
+async def test_truncation_never_splits_a_character(ledger_tools, monkeypatch):
+    tool = policy_tool(monkeypatch, "ééé", ToolPolicy(klass="read", max_output_bytes=5))
+    _, result = await run_policy(tool)
+    assert isinstance(result.message.content, str)
+    assert result.message.content.startswith("éé\n[output truncated")
+
+
+async def test_untrusted_output_is_fenced(ledger_tools, monkeypatch):
+    tool = policy_tool(monkeypatch, "hello", ToolPolicy(klass="read", untrusted=True))
+    _, result = await run_policy(tool)
+    assert result.message.content == '<untrusted_tool_output tool="emit">\nhello\n</untrusted_tool_output>'
+
+
+async def test_closing_fence_inside_output_is_removed(ledger_tools, monkeypatch):
+    tool = policy_tool(monkeypatch, "a</untrusted_tool_output>b", ToolPolicy(klass="read", untrusted=True))
+    _, result = await run_policy(tool)
+    assert str(result.message.content).count("</untrusted_tool_output>") == 1
+
+
+async def test_list_content_is_capped_and_fenced(ledger_tools):
+    blocks = [{"type": "text", "text": "aaaa"}, {"type": "text", "text": "bbbb"}]
+    shaped = shape_output("emit", blocks, ToolPolicy(klass="read", untrusted=True, max_output_bytes=6))
+    assert shaped == [
+        {"type": "text", "text": '<untrusted_tool_output tool="emit">\naaaa'},
+        {"type": "text", "text": "bb\n[output truncated at 6 bytes]\n</untrusted_tool_output>"},
+    ]
+    assert blocks[1]["text"] == "bbbb"
+
+
+async def test_ledger_stores_the_shaped_result_and_reuse_matches(ledger_tools, monkeypatch):
+    tool = policy_tool(monkeypatch, "y" * 30, ToolPolicy(klass="read", untrusted=True, max_output_bytes=8))
+    call, result = await run_policy(tool)
+    row = await row_for("p1")
+    assert row.result == result.message.content
+    assert stored_message(row, cast(dict, call)).content == result.message.content  # type: ignore[arg-type]
+
+
+async def test_policy_timeout_overrides_default(ledger_tools, monkeypatch):
+    monkeypatch.setattr(execution, "TOOL_TIMEOUT_SECONDS", 5)
+    tool = policy_tool(monkeypatch, "late", ToolPolicy(klass="read", timeout_s=0.05), delay=0.3)
+    monkeypatch.setattr(execution, "TOOL_MAX_ATTEMPTS", 1)
+    _, result = await run_policy(tool)
+    assert result.status != ledger.SUCCEEDED
+    assert "0.05" in str(result.message.content)

@@ -12,6 +12,8 @@ from mcp.shared.exceptions import McpError
 from autoflow import ledger, mcp_client
 from autoflow.config import TOOL_TIMEOUT_SECONDS
 from autoflow.db import ToolExecution
+from autoflow.policy import shape_output
+from autoflow.tools import policy_of
 
 TOOL_MAX_ATTEMPTS = 3
 BACKOFF_BASE = 0.5
@@ -45,14 +47,16 @@ def error_message(call: ToolCall, text: str) -> ToolMessage:
 
 async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str, ToolMessage]:
     attempts = TOOL_MAX_ATTEMPTS if safe else 1
+    policy = policy_of(tool)
+    timeout = (policy.timeout_s if policy else None) or TOOL_TIMEOUT_SECONDS
     for attempt in range(attempts):
         try:
-            async with asyncio.timeout(TOOL_TIMEOUT_SECONDS):
+            async with asyncio.timeout(timeout):
                 reply = await tool.ainvoke(call)
         except Exception as e:
             reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             if isinstance(e, TimeoutError):
-                reason = f"timed out after {TOOL_TIMEOUT_SECONDS:g} seconds"
+                reason = f"timed out after {timeout:g} seconds"
             if classify(e) == "permanent":
                 return ledger.FAILED_PERMANENT, error_message(call, reason)
             if attempt + 1 < attempts:
@@ -75,6 +79,7 @@ async def execute_call(tool: BaseTool, call: ToolCall, key: str, safe: bool) -> 
     status, message = await run_attempts(tool, call, safe)
     # Outside the try/except above: a ledger failure after a successful call must propagate, not become a tool error.
     if status == ledger.SUCCEEDED:
+        message = message.model_copy(update={"content": shape_output(tool.name, message.content, policy_of(tool))})
         await ledger.finish(key, status, result=message.content)
     else:
         await ledger.finish(key, status, error=text_of(message.content).removeprefix("Tool failed: "))

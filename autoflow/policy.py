@@ -130,3 +130,49 @@ async def check_call(tool: BaseTool, args: dict) -> str | None:
         if arg in args and (reason := await check_url(arg, args[arg], rule)):
             return reason
     return None
+
+
+FENCE_CLOSE = "</untrusted_tool_output>"
+
+
+def truncate_bytes(text: str, limit: int) -> str:
+    return text.encode()[:limit].decode(errors="ignore")
+
+
+def shape_output(tool_name: str, content: str | list, policy: ToolPolicy | None) -> str | list:
+    if policy is None:
+        return content
+    open_tag = f'<untrusted_tool_output tool="{tool_name}">\n'
+    limit = policy.max_output_bytes
+    if isinstance(content, str):
+        text = content
+        if len(text.encode()) > limit:
+            text = truncate_bytes(text, limit) + f"\n[output truncated at {limit} bytes]"
+        if policy.untrusted:
+            text = f"{open_tag}{text.replace(FENCE_CLOSE, '')}\n{FENCE_CLOSE}"
+        return text
+    blocks: list = []
+    left = limit
+    truncated = False
+    for block in content:
+        if not (isinstance(block, dict) and isinstance(block.get("text"), str)):
+            blocks.append(block)
+            continue
+        if truncated:
+            continue
+        text = block["text"]
+        size = len(text.encode())
+        if size > left:
+            text = truncate_bytes(text, left) + f"\n[output truncated at {limit} bytes]"
+            truncated = True
+        left -= size
+        blocks.append({**block, "text": text})
+    if policy.untrusted:
+        indexes = [i for i, b in enumerate(blocks) if isinstance(b, dict) and isinstance(b.get("text"), str)]
+        if indexes:
+            for i in indexes:
+                blocks[i] = {**blocks[i], "text": blocks[i]["text"].replace(FENCE_CLOSE, "")}
+            first, last = indexes[0], indexes[-1]
+            blocks[first] = {**blocks[first], "text": open_tag + blocks[first]["text"]}
+            blocks[last] = {**blocks[last], "text": blocks[last]["text"] + f"\n{FENCE_CLOSE}"}
+    return blocks
