@@ -77,7 +77,20 @@ async def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOu
     )
 
 
-async def run(workflow_id: str, payload: WorkflowState | Command) -> WorkflowOut:
+async def claim(workflow_id: str, wanted: str, interrupt_id: str | None = None) -> None:
+    async with running_lock:
+        workflow = await workflow_out(workflow_id)
+        if workflow.status == "not found":
+            raise HTTPException(404, "Workflow not found")
+        if workflow.status != wanted:
+            raise HTTPException(409, f"Workflow is {workflow.status}, not {wanted}")
+        # An answer approves only what the client was shown, not whatever is pending by the time it arrives.
+        if interrupt_id is not None and interrupt_id != workflow.interrupt_id:
+            raise HTTPException(409, "That approval is out of date; reload the workflow")
+        running.add(workflow_id)
+
+
+async def run(workflow_id: str, payload: WorkflowState | Command | None) -> WorkflowOut:
     running.add(workflow_id)
     error = None
     try:
@@ -119,14 +132,11 @@ async def get_workflow(workflow_id: str) -> WorkflowOut:
 
 @app.post("/workflows/{workflow_id}/answer")
 async def answer_workflow(workflow_id: str, body: Answer) -> WorkflowOut:
-    async with running_lock:
-        workflow = await workflow_out(workflow_id)
-        if workflow.status == "not found":
-            raise HTTPException(404, "Workflow not found")
-        if workflow.status != "awaiting approval":
-            raise HTTPException(409, f"Workflow is {workflow.status}, not awaiting approval")
-        # An answer approves only what the client was shown, not whatever is pending by the time it arrives.
-        if body.interrupt_id != workflow.interrupt_id:
-            raise HTTPException(409, "That approval is out of date; reload the workflow")
-        running.add(workflow_id)
+    await claim(workflow_id, "awaiting approval", body.interrupt_id)
     return await run(workflow_id, Command(resume=body.answer))
+
+
+@app.post("/workflows/{workflow_id}/resume")
+async def resume_workflow(workflow_id: str) -> WorkflowOut:
+    await claim(workflow_id, "stopped")
+    return await run(workflow_id, None)

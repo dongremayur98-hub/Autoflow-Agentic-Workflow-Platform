@@ -47,11 +47,11 @@ Built so far: everything in the layout above.
 - `config_for(workflow_id)` in `graph.py` builds the `thread_id` config; both entry points use it.
 
 ## API (phase 3)
-- `autoflow/api.py`: `POST /workflows` (201, returns the plan) · `POST /workflows/{id}/answer` (404 unknown, 409 if not awaiting approval) · `GET /workflows/{id}` · `GET /workflows` (newest 20).
+- `autoflow/api.py`: `POST /workflows` (201, returns the plan) · `POST /workflows/{id}/answer` (404 unknown, 409 if not awaiting approval) · `POST /workflows/{id}/resume` (404 unknown, 409 unless `stopped`; continues from the last checkpoint and returns the usual `WorkflowOut`, `stopped` again with `error` if it fails again) · `GET /workflows/{id}` · `GET /workflows` (newest 20).
 - Endpoints are `async def`. Requests block until the graph pauses or ends; approving waits until the next pause or the end.
 - Every workflow response is `WorkflowOut` (id, request, status, plan, results, pending, interrupt_id, error). `pending` is the interrupt payload (`kind` "plan" or "tool"), so a UI knows what it is approving. `POST .../answer` must echo `interrupt_id`; a stale one gets 409, so a retried or second-tab "yes" can't approve something the user never saw. An LLM error returns 200 with status `stopped` and `error` set, not a 500.
 - The lifespan runs `init_db(graph)` and `connect_tools()` at startup, and `close_tools()` and `close_db()` at shutdown. Interactive docs: `/docs`.
-- While a request is executing a workflow, the API reports status `running` (an in-process `running` set). An `asyncio.Lock` makes "check awaiting approval, then mark running" atomic, so a double-clicked answer gets 409 instead of running the plan twice. This only holds for a single uvicorn worker; multiple workers would need a Postgres advisory lock.
+- While a request is executing a workflow, the API reports status `running` (an in-process `running` set). `claim(id, wanted, interrupt_id=None)` is the one guard for both `/answer` and `/resume`: under an `asyncio.Lock` it checks the status (and the approval id) and marks the workflow running, so "check, then mark running" is atomic and a double-clicked answer or resume gets 409 instead of running twice. This only holds for a single uvicorn worker; multiple workers would need a Postgres advisory lock.
 
 ## MCP tools (phase 4)
 - `mcp_servers.json` lists stdio servers in `MultiServerMCPClient` format: `notes` (ours) and `fetch` (official, run with `uvx mcp-server-fetch`, downloaded on first use).
@@ -93,4 +93,4 @@ Built so far: everything in the layout above.
 - Decided against: ECC (everything-claude-code). It is too large and overlaps with superpowers.
 
 ## Phases
-0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history ✅ · 3 FastAPI ✅ · 4 MCP tools ✅ · 5 retries and recovery · 6 tests and logging
+0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history ✅ · 3 FastAPI ✅ · 4 MCP tools ✅ · 5 retries and recovery ✅ · 6 tests and logging

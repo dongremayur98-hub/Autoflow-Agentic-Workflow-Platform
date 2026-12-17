@@ -176,3 +176,81 @@ async def test_answer_for_a_stale_approval_is_409(client, fake, fake_tools):
     assert r.status_code == 409
     assert r.json() == {"detail": "That approval is out of date; reload the workflow"}
     assert fake_tools == []
+
+
+async def resume(client, wid):
+    return await client.post(f"/workflows/{wid}/resume")
+
+
+async def test_resume_after_execute_failure_completes(client, wid, fake):
+    fake.fail_on_step = RuntimeError
+    assert (await answer(client, wid, "yes")).json()["status"] == "stopped"
+    fake.fail_on_step = None
+    r = await resume(client, wid)
+    assert r.status_code == 200
+    assert r.json()["status"] == "completed"
+    assert len(r.json()["results"]) == 2
+
+
+async def test_resume_after_planner_failure_returns_the_plan(client, fake):
+    fake.steps = None
+    body = await create(client)
+    assert body["status"] == "stopped"
+    fake.steps = ["research the market", "write the memo"]
+    r = await resume(client, body["id"])
+    assert r.status_code == 200
+    assert r.json()["status"] == "awaiting approval"
+    assert r.json()["plan"] == ["research the market", "write the memo"]
+    assert r.json()["interrupt_id"]
+
+
+async def test_resume_unknown_workflow_is_404(client, fake):
+    r = await resume(client, "nope")
+    assert r.status_code == 404 and r.json() == {"detail": "Workflow not found"}
+
+
+async def test_resume_when_not_stopped_is_409(client, fake):
+    waiting = (await create(client))["id"]
+    done = (await create(client))["id"]
+    await answer(client, done, "yes")
+    calls_before = len(fake.step_prompts)
+    r = await resume(client, waiting)
+    assert r.status_code == 409
+    assert r.json() == {"detail": "Workflow is awaiting approval, not stopped"}
+    r = await resume(client, done)
+    assert r.status_code == 409
+    assert r.json() == {"detail": "Workflow is completed, not stopped"}
+    assert len(fake.step_prompts) == calls_before
+
+
+async def test_resume_while_running_is_409(client, wid, fake, monkeypatch):
+    fake.fail_on_step = RuntimeError
+    await answer(client, wid, "yes")
+    fake.fail_on_step = None
+    started, release = asyncio.Event(), asyncio.Event()
+    real_ainvoke = fake.ainvoke
+
+    async def slow_ainvoke(prompt):
+        started.set()
+        await release.wait()
+        return await real_ainvoke(prompt)
+
+    monkeypatch.setattr(fake, "ainvoke", slow_ainvoke)
+    first = asyncio.create_task(resume(client, wid))
+    await asyncio.wait_for(started.wait(), 5)
+    second = await resume(client, wid)
+    release.set()
+    assert second.status_code == 409
+    assert second.json() == {"detail": "Workflow is running, not stopped"}
+    assert (await first).json()["status"] == "completed"
+    assert len(fake.step_prompts) == 2
+
+
+async def test_resume_that_fails_again_is_reported_and_stays_resumable(client, wid, fake):
+    fake.fail_on_step = RuntimeError
+    await answer(client, wid, "yes")
+    r = await resume(client, wid)
+    assert r.status_code == 200
+    assert r.json()["status"] == "stopped" and r.json()["error"] == "LLM unavailable"
+    fake.fail_on_step = None
+    assert (await resume(client, wid)).json()["status"] == "completed"
