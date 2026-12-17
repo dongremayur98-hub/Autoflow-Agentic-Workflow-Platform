@@ -1,6 +1,6 @@
 import hashlib
 import json
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -21,9 +21,21 @@ def idempotency_key(workflow_id: str, message_id: str, index: int) -> str:
     return hashlib.sha256(f"{workflow_id}:{message_id}:{index}".encode()).hexdigest()
 
 
+def strip_nul(value: Any) -> Any:
+    # Postgres rejects \u0000 in jsonb and 0x00 in text, and a tool (fetch) can return either.
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [strip_nul(v) for v in value]
+    if isinstance(value, dict):
+        return {strip_nul(k): strip_nul(v) for k, v in value.items()}
+    return value
+
+
 async def begin(
     key: str, workflow_id: str, step_index: int, tool_name: str, args: dict, write: bool
 ) -> tuple[ToolExecution, bool]:
+    args = strip_nul(args)
     args_hash = hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest()
     stmt = (
         insert(ToolExecution)
@@ -46,6 +58,8 @@ async def begin(
         row = await session.scalar(select(ToolExecution).where(ToolExecution.idempotency_key == key))
     if row is None:
         raise RuntimeError(f"ledger row {key} vanished")
+    if not created and (row.tool_name != tool_name or row.args_hash != args_hash):
+        raise ValueError(f"idempotency key {key} belongs to a different call ({row.tool_name}); refusing to reuse it")
     return row, created
 
 
@@ -64,7 +78,7 @@ async def finish(key: str, status: str, result: object | None = None, error: str
         await session.execute(
             update(ToolExecution)
             .where(ToolExecution.idempotency_key == key)
-            .values(status=status, result=result, error=error, finished_at=func.now())
+            .values(status=status, result=strip_nul(result), error=strip_nul(error), finished_at=func.now())
         )
         await session.commit()
 
@@ -83,7 +97,7 @@ async def resolve(key: str, decision: str, result: str = "") -> None:
     if decision == "retry":
         values = {"status": RETRY}
     elif decision == "done":
-        values = {"status": SUCCEEDED, "result": result, "finished_at": func.now()}
+        values = {"status": SUCCEEDED, "result": strip_nul(result), "finished_at": func.now()}
     elif decision == "skip":
         values = {"status": SKIPPED}
     else:

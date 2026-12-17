@@ -6,6 +6,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 import autoflow.db
 from autoflow.config import DATABASE_URL
@@ -63,3 +64,11 @@ async def test_check_schema_names_the_fix_when_behind(monkeypatch):
     monkeypatch.setattr(autoflow.db, "head_revision", lambda: "zzz")
     with pytest.raises(autoflow.db.SchemaOutOfDate, match="alembic upgrade head"):
         await autoflow.db.check_schema()
+
+
+async def test_database_errors_do_not_leak_parameters(database):
+    secret = '{"a": "\\u0000 top-secret"}'
+    with pytest.raises(DBAPIError) as caught:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT CAST(:v AS jsonb)"), {"v": secret})
+    assert "top-secret" not in str(caught.value)

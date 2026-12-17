@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from autoflow import execution, ledger
 from autoflow.db import ToolExecution, engine
 from autoflow.graph import builder, config_for, run_graph, workflow_status
-from autoflow.nodes import MAX_PLAN_STEPS, MAX_TOOL_ROUNDS, is_permanent, is_transient
+from autoflow.nodes import MAX_PLAN_STEPS, MAX_TOOL_ROUNDS, is_permanent, is_transient, tools_node
 from autoflow.prompts import MALFORMED_PROMPT
 from autoflow.state import WorkflowState
 
@@ -130,9 +130,61 @@ async def test_status_stopped_when_step_fails(fake, graph):
 
 
 class HttpError(Exception):
-    def __init__(self, status_code: int):
+    def __init__(self, status_code: int, body: object = None):
         super().__init__(f"HTTP {status_code}")
         self.status_code = status_code
+        self.body = body
+
+
+def groq_body(code: str) -> dict:
+    # The shape groq's APIStatusError.body has: the decoded JSON response, error nested under "error".
+    return {"error": {"message": "Failed to call a function.", "type": "invalid_request_error", "code": code}}
+
+
+@pytest.mark.parametrize("code", ["tool_use_failed", "json_validate_failed"])
+@pytest.mark.parametrize("body_of", [groq_body, lambda code: {"code": code}], ids=["nested", "flat"])
+def test_model_output_failures_are_transient_not_permanent(code, body_of):
+    exc = HttpError(400, body_of(code))
+    assert is_transient(exc) is True
+    assert is_permanent(exc) is False
+
+
+@pytest.mark.parametrize("body", [None, "plain text", [], {"error": "oops"}, {"error": {"code": None}}, groq_body("invalid_api_key")])
+def test_other_client_errors_stay_permanent(body):
+    exc = HttpError(400, body)
+    assert is_transient(exc) is False
+    assert is_permanent(exc) is True
+
+
+async def test_planner_retries_a_malformed_generation(fake, graph):
+    fake.failures = [HttpError(400, groq_body("json_validate_failed"))]
+    config, _ = await start(graph, "do x")
+    assert workflow_status(await graph.aget_state(config)) == "awaiting approval"
+    assert fake.attempts == 2
+
+
+async def test_planner_malformed_generation_that_keeps_failing_is_resumable(fake, graph):
+    fake.failures = [HttpError(400, groq_body("json_validate_failed"))] * 3
+    config = config_for(uuid4().hex)
+    with pytest.raises(HttpError):
+        await graph.ainvoke(WorkflowState(request="do x"), config)
+    assert fake.attempts == 3
+    assert workflow_status(await graph.aget_state(config)) == "stopped"
+    await graph.ainvoke(None, config)
+    assert workflow_status(await graph.aget_state(config)) == "awaiting approval"
+
+
+async def test_step_malformed_generation_that_keeps_failing_is_resumable(fake, graph):
+    config, _ = await start(graph, "do x")
+    fake.failures = [HttpError(400, groq_body("tool_use_failed"))] * 3
+    with pytest.raises(HttpError):
+        await graph.ainvoke(Command(resume="yes"), config)
+    assert fake.attempts == 4  # 1 planner call + 3 failed execute attempts
+    assert workflow_status(await graph.aget_state(config)) == "stopped"
+    await graph.ainvoke(None, config)
+    snapshot = await graph.aget_state(config)
+    assert workflow_status(snapshot) == "completed"
+    assert len(snapshot.values["results"]) == 2
 
 
 @pytest.mark.parametrize(
@@ -268,7 +320,9 @@ async def test_read_only_batch_interrupted_midway_resumes_without_asking(fake, f
     batch = [tc("lookup", {"q": "a"}, "1"), tc("crash", {}, "2")]
     config = await stop_in_tool_batch(fake, graph, crash_once, batch)
     assert (await graph.aget_state(config)).next == ("tools",)
+    assert fake_tools == [("lookup", {"q": "a"})]
     await graph.ainvoke(None, config)
+    assert fake_tools == [("lookup", {"q": "a"})]  # the finished call was reused from the ledger, not re-run
     assert workflow_status(await graph.aget_state(config)) == "completed"
 
 
@@ -393,18 +447,57 @@ async def test_whitespace_reply_fails_the_step_instead_of_completing(fake, graph
     assert snapshot.values["error"] == "Step 2 produced an empty result"
 
 
-def malformed(id: str = "1") -> AIMessage:
-    bad = {"name": "save", "args": "{bad", "id": id, "error": "bad json", "type": "invalid_tool_call"}
+def malformed(id: str | None = "1", name: str = "save") -> AIMessage:
+    bad = {"name": name, "args": "{bad", "id": id, "error": "bad json", "type": "invalid_tool_call"}
     return AIMessage(content="", invalid_tool_calls=[bad])
 
 
-async def test_malformed_tool_call_gets_a_repair_round(fake, fake_tools, graph):
+def assert_every_call_answered(messages: list) -> None:
+    # Providers reject an assistant tool call that has no tool message with the same id.
+    for i, message in enumerate(messages):
+        if not isinstance(message, AIMessage):
+            continue
+        ids = [c["id"] for c in message.tool_calls + message.invalid_tool_calls]
+        assert all(ids), ids
+        answered = {m.tool_call_id for m in messages[i + 1 :] if isinstance(m, ToolMessage)}
+        assert set(ids) <= answered, (ids, answered)
+
+
+@pytest.mark.parametrize("id", ["1", None, ""])
+async def test_malformed_tool_call_gets_a_repair_round(fake, fake_tools, graph, id):
     fake.steps = ["save it"]
-    fake.replies = [malformed(), AIMessage("repaired")]
+    fake.replies = [malformed(id), AIMessage("repaired")]
     config, _ = await approved(graph)
     assert workflow_status(await graph.aget_state(config)) == "completed"
-    assert any(isinstance(m, HumanMessage) and m.content == MALFORMED_PROMPT for m in fake.messages_seen[1])
+    answers = [m for m in fake.messages_seen[1] if isinstance(m, ToolMessage)]
+    assert len(answers) == 1
+    assert answers[0].status == "error"
+    assert answers[0].name == "save"
+    assert MALFORMED_PROMPT in answers[0].content
+    assert "bad json" in answers[0].content
+    assert not any(isinstance(m, HumanMessage) and m.content == MALFORMED_PROMPT for m in fake.messages_seen[1])
+    assert_every_call_answered(fake.messages_seen[1])
     assert (await graph.aget_state(config)).values["results"] == ["repaired"]
+
+
+async def test_every_malformed_call_in_one_reply_is_answered(fake, fake_tools, graph):
+    fake.steps = ["save it"]
+    two = malformed(None)
+    two.invalid_tool_calls.append({"name": "lookup", "args": "{", "id": "x", "error": "bad", "type": "invalid_tool_call"})
+    fake.replies = [two, AIMessage("repaired")]
+    config, _ = await approved(graph)
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+    assert len([m for m in fake.messages_seen[1] if isinstance(m, ToolMessage)]) == 2
+    assert_every_call_answered(fake.messages_seen[1])
+
+
+async def test_repair_after_a_valid_round_keeps_every_call_answered(fake, fake_tools, graph):
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("lookup", {"q": "a"}, "1")), malformed(None), AIMessage("repaired")]
+    config, _ = await approved(graph)
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+    assert_every_call_answered(fake.messages_seen[2])
+    assert fake_tools == [("lookup", {"q": "a"})]
 
 
 async def test_malformed_tool_calls_forever_fail_at_the_round_cap(fake, fake_tools, graph):
@@ -607,3 +700,30 @@ async def test_run_graph_runs_a_real_graph(fake, graph):
     assert paused["__interrupt__"][0].value["kind"] == "plan"
     done = await run_graph(graph, Command(resume="yes"), config)
     assert done["results"] == ["result 1", "result 2"]
+
+
+async def test_nul_in_a_read_only_tool_result_does_not_jam_the_workflow(fake, fake_tools, graph):
+    fake.steps = ["look it up"]
+    fake.replies = [calls(tc("lookup", {"q": "a\x00b"}, "1")), AIMessage("done")]
+    config, _ = await approved(graph)
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+    (row,) = await ledger_rows(config)
+    assert (row.status, row.args, row.result) == (ledger.SUCCEEDED, {"q": "ab"}, "found ab")
+
+
+async def test_nul_in_a_write_tools_args_works(fake, fake_tools, graph):
+    fake.steps = ["save it"]
+    fake.replies = [calls(tc("save", {"text": "x\x00y"}, "1")), AIMessage("done")]
+    config, _ = await approved(graph)
+    await graph.ainvoke(Command(resume="yes"), config)
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+    (row,) = await ledger_rows(config)
+    assert (row.status, row.args) == (ledger.SUCCEEDED, {"text": "xy"})
+
+
+async def test_an_ai_message_without_an_id_is_refused_instead_of_keyed_with_empty_string(fake, fake_tools):
+    message = calls(tc("lookup", {"q": "a"}, "1"))
+    message.id = None
+    state = WorkflowState(request="x", messages=[message])
+    with pytest.raises(ValueError, match="message id"):
+        await tools_node(state, config_for(uuid4().hex))
