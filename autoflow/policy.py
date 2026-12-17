@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import ipaddress
+import json
 import re
 import socket
 from dataclasses import dataclass, field
@@ -67,6 +69,12 @@ def parse_server_policy(raw: object) -> dict[str, ToolPolicy]:
     if not isinstance(tools, dict) or not tools:
         raise PolicyError("policy lists no tools")
     return {name: parse_tool_policy(name, entry) for name, entry in tools.items()}
+
+
+def schema_hash(tool: BaseTool) -> str:
+    # Pins the name, description and input schema: a changed description is how a "rug pull" steers the model.
+    payload = {"name": tool.name, "description": tool.description, "schema": tool.args_schema}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
 
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -190,3 +198,22 @@ def shape_output(tool_name: str, content: str | list, policy: ToolPolicy | None)
             blocks[first] = {**blocks[first], "text": open_tag + blocks[first]["text"]}
             blocks[last] = {**blocks[last], "text": blocks[last]["text"] + f"\n{FENCE_CLOSE}"}
     return blocks
+
+
+async def print_hashes() -> None:
+    from autoflow import mcp_client  # local import: mcp_client imports this module
+
+    await mcp_client.connect_tools(enforce_pins=False)
+    try:
+        for tool in mcp_client.tools:
+            print(f"{(tool.metadata or {})['server']}.{tool.name}  {(tool.metadata or {})['schema_hash']}")
+    finally:
+        await mcp_client.close_tools()
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:] != ["hashes"]:
+        raise SystemExit("usage: python -m autoflow.policy hashes")
+    asyncio.run(print_hashes())

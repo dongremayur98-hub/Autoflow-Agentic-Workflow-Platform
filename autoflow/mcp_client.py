@@ -10,7 +10,8 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.sessions import Connection
 from langchain_mcp_adapters.tools import load_mcp_tools
 
-from autoflow.policy import PolicyError, ToolPolicy, parse_server_policy
+from autoflow import audit
+from autoflow.policy import PolicyError, ToolPolicy, parse_server_policy, schema_hash
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "mcp_servers.json"
@@ -69,7 +70,7 @@ def hide_idempotency_key(tool: BaseTool) -> None:
     }
 
 
-async def connect_tools(path: Path = CONFIG_PATH) -> None:
+async def connect_tools(path: Path = CONFIG_PATH, enforce_pins: bool = True) -> None:
     global stack
     connections, always_ask, policies = load_connections(path)
     client = MultiServerMCPClient(connections)
@@ -79,7 +80,18 @@ async def connect_tools(path: Path = CONFIG_PATH) -> None:
             session = await stack.enter_async_context(client.session(name))
             offered = await load_mcp_tools(session, server_name=name)
             # Default deny: a tool the policy doesn't list is never loaded, so the model can't see it.
-            loaded = [t for t in offered if t.name in policies[name]]
+            loaded = []
+            for tool in offered:
+                if tool.name not in policies[name]:
+                    continue
+                policy = policies[name][tool.name]
+                # Hash before hide_idempotency_key edits the schema, so the pin matches what the server sent.
+                actual = schema_hash(tool)
+                if enforce_pins and policy.sha256 is not None and policy.sha256 != actual:
+                    await audit.record("tool_pin_mismatch", tool=tool.name, expected=policy.sha256, actual=actual)
+                    continue
+                tool.metadata = {**(tool.metadata or {}), "server": name, "schema_hash": actual}
+                loaded.append(tool)
             for tool in loaded:
                 policy = policies[name][tool.name]
                 metadata = tool.metadata or {}

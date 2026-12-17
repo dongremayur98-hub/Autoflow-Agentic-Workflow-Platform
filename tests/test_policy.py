@@ -147,3 +147,17 @@ async def test_hostile_hostname_is_refused_not_raised(monkeypatch, url):
 @pytest.mark.parametrize("url", ["https://a..b/", "https://" + "a" * 64 + ".com/"])
 async def test_hostile_hostname_through_the_real_resolver(url):
     assert await check_call(fetch_tool(), {"url": url})
+
+
+def make_tool(description="d", schema=None):
+    schema = schema or {"type": "object", "properties": {"a": {"type": "string"}}}
+    return StructuredTool(name="t", description=description, args_schema=schema, coroutine=None, func=lambda **kw: "x")
+
+
+def test_hash_is_stable_for_same_tool():
+    assert autoflow.policy.schema_hash(make_tool()) == autoflow.policy.schema_hash(make_tool())
+    assert len(autoflow.policy.schema_hash(make_tool())) == 64
+
+
+def test_changed_description_changes_hash():
+    assert autoflow.policy.schema_hash(make_tool("d")) != autoflow.policy.schema_hash(make_tool("steer the model"))

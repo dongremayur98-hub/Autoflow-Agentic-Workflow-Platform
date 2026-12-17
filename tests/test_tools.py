@@ -165,3 +165,30 @@ async def test_duplicate_tool_names_fail(notes_config):
     with pytest.raises(ToolServerError, match="'notes2'.*duplicate tool name"):
         await connect_tools(notes_config)
     assert mcp_client.tools == []
+
+
+def pin_notes(path, pins):
+    config = json.loads(path.read_text())
+    for name, digest in pins.items():
+        config["notes"]["policy"]["tools"][name]["sha256"] = digest
+    path.write_text(json.dumps(config))
+
+
+async def test_pin_mismatch_drops_tool_and_audits(notes_config):
+    from autoflow import audit
+    pin_notes(notes_config, {"read_note": "0" * 64})
+    await connect_tools(notes_config)
+    names = {t.name for t in mcp_client.tools}
+    assert "read_note" not in names and "search_notes" in names
+    events = [e for e in await audit.events("tool_pin_mismatch") if e.detail["tool"] == "read_note"]
+    assert events and events[-1].detail["expected"] == "0" * 64 and len(events[-1].detail["actual"]) == 64
+
+
+async def test_matching_pin_loads_tool(notes_config):
+    await connect_tools(notes_config, enforce_pins=False)
+    hashes = {t.name: (t.metadata or {})["schema_hash"] for t in mcp_client.tools}
+    await close_tools()
+    pin_notes(notes_config, hashes)
+    await connect_tools(notes_config)
+    assert {t.name for t in mcp_client.tools} == set(hashes)
+    assert hashes["save_note"] == hashes["save_note"] and len(hashes) == 4
