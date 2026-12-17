@@ -68,6 +68,9 @@ def parse_server_policy(raw: object) -> dict[str, ToolPolicy]:
     return {name: parse_tool_policy(name, entry) for name, entry in tools.items()}
 
 
+NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
 async def resolve(host: str) -> list[str]:
     infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
     return [str(info[4][0]) for info in infos]
@@ -75,11 +78,13 @@ async def resolve(host: str) -> list[str]:
 
 def is_private(address: str) -> bool:
     ip = ipaddress.ip_address(address.split("%")[0])
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return (
-        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
-    )
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        elif ip in NAT64:
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    # Allowlist: only globally routable addresses pass (the denylist missed CGNAT 100.64/10 and NAT64).
+    return not ip.is_global or ip.is_loopback or ip.is_multicast or ip.is_unspecified
 
 
 async def check_url(arg: str, value: object, rule: ArgRule) -> str | None:
@@ -104,7 +109,7 @@ async def check_url(arg: str, value: object, rule: ArgRule) -> str | None:
     except ValueError:
         try:
             addresses = await resolve(host)
-        except OSError:
+        except (OSError, UnicodeError):
             return f"{arg} host could not be resolved"
     if not addresses or any(is_private(a) for a in addresses):
         return f"{arg} points to a private or reserved address"
@@ -115,7 +120,9 @@ async def check_call(tool: BaseTool, args: dict) -> str | None:
     if isinstance(tool.args_schema, dict):
         error = next(iter(Draft202012Validator(tool.args_schema).iter_errors(args)), None)
         if error is not None:
-            return f"Invalid arguments: {error.message}"
+            # Never the message or instance: they echo the argument value, which may be a secret.
+            path = ".".join(str(p) for p in error.absolute_path) or "(root)"
+            return f"Invalid arguments: {path} failed {error.validator}"
     policy = (tool.metadata or {}).get("policy")
     if policy is None:
         return None

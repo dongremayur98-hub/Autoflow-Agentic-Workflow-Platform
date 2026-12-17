@@ -77,13 +77,16 @@ async def test_wrong_type_is_refused():
     "url",
     [
         "http://example.com/",
-        "file:///etc/passwd",
+        "file://host/etc/passwd",
         "https://127.0.0.1/",
         "https://169.254.169.254/latest/",
         "https://[::1]/",
         "https://[::ffff:127.0.0.1]/",
         "https://user@example.com/",
         "https:///nohost",
+        "https://[::1",
+        "https://100.100.100.200/",
+        "https://[64:ff9b::7f00:1]/",
     ],
 )
 async def test_bad_urls_are_refused(monkeypatch, url):
@@ -119,3 +122,28 @@ async def test_public_https_is_allowed(monkeypatch):
 async def test_unresolvable_host_is_refused(monkeypatch):
     resolving(monkeypatch, OSError("no such host"))
     assert await check_call(fetch_tool(), {"url": "https://nope.invalid/"})
+
+
+@pytest.mark.anyio
+async def test_file_scheme_reason_is_the_scheme(monkeypatch):
+    resolving(monkeypatch, ["93.184.216.34"])
+    assert "scheme" in (await check_call(fetch_tool(), {"url": "file://host/etc/passwd"}) or "")
+
+
+@pytest.mark.anyio
+async def test_localhost_resolving_to_loopback_is_refused(monkeypatch):
+    resolving(monkeypatch, ["127.0.0.1"])
+    assert await check_call(fetch_tool(), {"url": "https://localhost/"})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["https://a..b/", "https://" + "a" * 64 + ".com/"])
+async def test_hostile_hostname_is_refused_not_raised(monkeypatch, url):
+    resolving(monkeypatch, UnicodeError("label empty or too long"))
+    assert await check_call(fetch_tool(), {"url": url})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["https://a..b/", "https://" + "a" * 64 + ".com/"])
+async def test_hostile_hostname_through_the_real_resolver(url):
+    assert await check_call(fetch_tool(), {"url": url})

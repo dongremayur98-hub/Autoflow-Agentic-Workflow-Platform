@@ -757,3 +757,19 @@ async def test_an_ai_message_without_an_id_is_refused_instead_of_keyed_with_empt
     state = WorkflowState(request="x", messages=[message])
     with pytest.raises(ValueError, match="message id"):
         await tools_node(state, config_for(uuid4().hex))
+
+
+async def test_secret_in_a_mistyped_arg_is_not_leaked(fake, fake_tools, monkeypatch, graph):
+    async def run(**kwargs) -> str:
+        return ""
+
+    schema = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+    tool = StructuredTool(name="count", description="d", args_schema=schema, coroutine=run, metadata={"readOnlyHint": True})
+    monkeypatch.setattr(autoflow.mcp_client, "tools", [tool])
+    fake.steps = ["x"]
+    fake.replies = [calls(tc("count", {"n": "sk-SECRET-123"}, "1")), AIMessage("done")]
+    await approved(graph)
+    [error] = tool_messages(fake)
+    [event] = await audit.events("tool_refused")
+    assert "sk-SECRET-123" not in str(error.content) and "sk-SECRET-123" not in str(event.detail)
+    assert str(error.content).startswith("Refused: Invalid arguments")
