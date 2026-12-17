@@ -53,4 +53,4 @@ Built so far: config, state, prompts, nodes, graph, main.py, tests.
 - Decided against: ECC (everything-claude-code). It is too large and overlaps with superpowers.
 
 ## Phases
-0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ code + tests; live Groq run pending · 2 Postgres checkpointer + history · 3 FastAPI · 4 MCP tools · 5 retries and recovery · 6 tests and logging
+0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history · 3 FastAPI · 4 MCP tools · 5 retries and recovery · 6 tests and logging
