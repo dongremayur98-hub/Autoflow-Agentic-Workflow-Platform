@@ -78,6 +78,7 @@ async def test_finish_stores_an_error():
 async def test_resolve_maps_decisions():
     for key in ("a", "b", "c"):
         await make(key)
+        await ledger.finish(key, ledger.OUTCOME_UNKNOWN)
     await ledger.resolve("a", "retry")
     await ledger.resolve("b", "done", "ok")
     await ledger.resolve("c", "skip")
@@ -88,6 +89,16 @@ async def test_resolve_maps_decisions():
     assert c.status == ledger.SKIPPED
     with pytest.raises(ValueError):
         await ledger.resolve("a", "maybe")
+
+
+async def test_resolve_changes_only_an_unknown_outcome():
+    await make()
+    await ledger.finish("k1", ledger.SUCCEEDED, result="saved")
+    with pytest.raises(ValueError, match="not awaiting reconciliation"):
+        await ledger.resolve("k1", "retry")
+    row = await reread("k1")
+    assert row is not None
+    assert (row.status, row.result) == (ledger.SUCCEEDED, "saved")
 
 
 async def test_restart_increments_attempt():

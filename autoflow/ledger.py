@@ -88,9 +88,18 @@ async def resolve(key: str, decision: str, result: str = "") -> None:
         values = {"status": SKIPPED}
     else:
         raise ValueError(f"unknown decision: {decision}")
+    # Only a human's answer about an unknown outcome may change a row here; a stray call must not flip a finished one.
+    stmt = (
+        update(ToolExecution)
+        .where(ToolExecution.idempotency_key == key, ToolExecution.status == OUTCOME_UNKNOWN)
+        .values(**values)
+        .returning(ToolExecution.id)
+    )
     async with AsyncSession(engine) as session:
-        await session.execute(update(ToolExecution).where(ToolExecution.idempotency_key == key).values(**values))
+        updated = (await session.execute(stmt)).scalar() is not None
         await session.commit()
+    if not updated:
+        raise ValueError(f"ledger row {key} is not awaiting reconciliation")
 
 
 def next_action(row: ToolExecution, created: bool, safe: bool) -> Literal["run", "reuse", "reconcile"]:

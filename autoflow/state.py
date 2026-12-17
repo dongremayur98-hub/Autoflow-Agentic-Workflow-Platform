@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
@@ -19,3 +19,5 @@ class WorkflowState(BaseModel):
     results: list[str] = []
     messages: Annotated[list[AnyMessage], add_messages] = []  # the current step's tool conversation
     tool_rounds: int = 0
+    outcome: Literal["", "failed", "needs_reconciliation"] = ""
+    error: str = ""

@@ -51,16 +51,18 @@ async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str,
                 reply = await tool.ainvoke(call)
         except Exception as e:
             reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            if isinstance(e, TimeoutError):
+                reason = f"timed out after {TOOL_TIMEOUT_SECONDS:g} seconds"
             if classify(e) == "permanent":
                 return ledger.FAILED_PERMANENT, error_message(call, reason)
             if attempt + 1 < attempts:
                 await asyncio.sleep(BACKOFF_BASE * 2**attempt * (1 + random.random() / 2))
                 continue
-            if safe:
-                return ledger.FAILED_TRANSIENT, error_message(call, reason)
-            # The write may have happened before the failure, so we can't call it failed.
+            # A write may have happened before the failure, so we can't call it failed.
             unknown = f"{reason}. The result is unknown: the action may or may not have been done."
-            return ledger.OUTCOME_UNKNOWN, error_message(call, unknown)
+            if not safe:
+                return ledger.OUTCOME_UNKNOWN, error_message(call, unknown)
+            return ledger.FAILED_TRANSIENT, error_message(call, unknown if tool.name in mcp_client.idempotent else reason)
         if reply.status == "error":
             return ledger.FAILED_PERMANENT, error_message(call, text_of(reply.content))
         return ledger.SUCCEEDED, reply

@@ -16,6 +16,7 @@ from sqlalchemy import text  # noqa: E402
 
 import autoflow.mcp_client  # noqa: E402
 import autoflow.nodes  # noqa: E402
+from autoflow import ledger  # noqa: E402
 from autoflow.db import close_db, engine, init_db  # noqa: E402
 from autoflow.graph import graph  # noqa: E402
 from autoflow.state import Plan  # noqa: E402
@@ -25,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class Crash(BaseException):
-    """Stands in for a process dying mid-tool: `tools_node` only catches Exception."""
+    """Stands in for a process dying mid-tool: `execute_call` only catches Exception."""
 
 
 class FakePlanner:
@@ -106,8 +107,15 @@ async def database(anyio_backend):
     await close_db()
 
 
+async def empty_ledger():
+    async with engine.begin() as conn:
+        await conn.execute(text("TRUNCATE tool_executions"))
+
+
+# Async and on `database`: tools_node records every call in the tool_executions table.
 @pytest.fixture
-def fake_tools(monkeypatch):
+async def fake_tools(monkeypatch, database):
+    await empty_ledger()
     calls: list[tuple[str, dict]] = []
 
     def lookup(q: str) -> str:
@@ -161,8 +169,7 @@ class LedgerTools:
 
 @pytest.fixture
 async def ledger_tools(monkeypatch, database):
-    async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE tool_executions"))
+    await empty_ledger()
     env = LedgerTools()
     seen: set[str] = set()
 
@@ -224,3 +231,18 @@ async def ledger_tools(monkeypatch, database):
     monkeypatch.setattr(autoflow.mcp_client, "tools", tools)
     monkeypatch.setattr(autoflow.mcp_client, "idempotent", {"save_once"})
     return env
+
+
+@pytest.fixture
+def finish_fails_once(monkeypatch):
+    # The tool ran, then recording its success failed: the row is left `started`, as after a crash at that moment.
+    real_finish = ledger.finish
+    state = {"failed": False}
+
+    async def finish(key, status, result=None, error=None):
+        if status == ledger.SUCCEEDED and not state["failed"]:
+            state["failed"] = True
+            raise RuntimeError("database down")
+        await real_finish(key, status, result=result, error=error)
+
+    monkeypatch.setattr(ledger, "finish", finish)

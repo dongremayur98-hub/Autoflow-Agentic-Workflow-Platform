@@ -18,16 +18,19 @@ def memory_graph(monkeypatch):
     monkeypatch.setattr(main, "graph", builder.compile(checkpointer=InMemorySaver()))
 
 
-def answers(monkeypatch, *replies: str | type[BaseException]):
+def answers(monkeypatch, *replies: str | type[BaseException]) -> list[str]:
     queue = list(replies)
+    prompts: list[str] = []
 
     def fake_input(prompt=""):
+        prompts.append(prompt)
         reply = queue.pop(0)
         if isinstance(reply, str):
             return reply
         raise reply()
 
     monkeypatch.setattr("builtins.input", fake_input)
+    return prompts
 
 
 async def test_ctrl_c_at_approval_says_saved(fake, monkeypatch, capsys):
@@ -99,25 +102,34 @@ async def test_declining_the_resume_prompt_leaves_the_workflow_stopped(fake, mon
     assert f"main.py open {workflow_id}" in capsys.readouterr().out
 
 
-async def test_open_after_an_interrupted_write_asks_before_running_it_again(fake, fake_tools, crash_once, monkeypatch, capsys):
+async def test_open_after_an_interrupted_write_asks_how_it_ended(fake, ledger_tools, finish_fails_once, monkeypatch, capsys):
     fake.steps = ["save it"]
-    batch = [
-        {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"},
-        {"name": "crash", "args": {}, "id": "2", "type": "tool_call"},
-    ]
-    fake.replies = [AIMessage("", tool_calls=batch), AIMessage("done")]
+    save_call = {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
+    fake.replies = [AIMessage("", tool_calls=[save_call]), AIMessage("done")]
     workflow_id = uuid4().hex
-    answers(monkeypatch, "yes", "yes")  # approve the plan and the write; the crash then kills the run
-    with pytest.raises(crash_once):
-        await main.drive(workflow_id, request="do x")
-    assert fake_tools == [("save", {"text": "x"})]
-    capsys.readouterr()
+    answers(monkeypatch, "yes", "yes")  # approve the plan and the write; recording its result then fails
+    await main.drive(workflow_id, request="do x")
+    assert "database down" in capsys.readouterr().out
 
-    answers(monkeypatch, "yes", "no")  # confirm the resume, then refuse the write
+    prompts = answers(monkeypatch, "yes", "maybe", "skip")  # confirm the resume; a bad answer asks again
     await main.open_workflow(workflow_id)
     out = capsys.readouterr().out
-    assert "The workflow wants to run:" in out and "save(" in out
-    assert fake_tools == [("save", {"text": "x"})]
+    assert out.count('  save({"text": "x"})') == 2
+    assert ["retry / skip / done <what the result was>" in p for p in prompts] == [False, True, True]
+    assert "## save it\ndone" in out
+    assert ledger_tools.calls == [("save", {"text": "x"})]
+
+
+async def test_needs_reconciliation_says_saved(fake, ledger_tools, finish_fails_once, monkeypatch, capsys):
+    fake.steps = ["save it"]
+    save_call = {"name": "save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
+    fake.replies = [AIMessage("", tool_calls=[save_call]), AIMessage("done")]
+    workflow_id = uuid4().hex
+    answers(monkeypatch, "yes", "yes")
+    await main.drive(workflow_id, request="do x")
+    answers(monkeypatch, "yes", KeyboardInterrupt)
+    await main.open_workflow(workflow_id)
+    assert f"Saved. Continue with: uv run python main.py open {workflow_id}" in capsys.readouterr().out
 
 
 async def test_open_completed_workflow_does_not_run_the_graph(fake, monkeypatch, capsys):

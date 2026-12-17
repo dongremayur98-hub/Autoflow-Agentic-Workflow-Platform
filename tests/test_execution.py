@@ -1,3 +1,4 @@
+import asyncio
 from typing import cast
 
 import pytest
@@ -138,8 +139,24 @@ async def test_timeout_after_write_side_effect_is_outcome_unknown(ledger_tools):
     assert result.status == ledger.OUTCOME_UNKNOWN
     assert ledger_tools.invocations["slow_save"] == 1
     assert "unknown" in str(result.message.content).lower()
+    assert "timed out after 0.05 seconds" in str(result.message.content)
     assert result.message.status == "error"
     assert (await row_for("k1")).status == ledger.OUTCOME_UNKNOWN
+
+
+async def test_idempotent_write_that_always_times_out_says_the_result_is_unknown(ledger_tools, monkeypatch):
+    async def stuck(text: str, idempotency_key: str) -> str:
+        await asyncio.sleep(5)
+        return "saved"
+
+    tool = StructuredTool.from_function(coroutine=stuck, name="stuck", description="Stuck save.")
+    monkeypatch.setattr(mcp_client, "tools", [*mcp_client.tools, tool])
+    monkeypatch.setattr(mcp_client, "idempotent", {*mcp_client.idempotent, "stuck"})
+    _, result = await run("stuck", {"text": "hi"}, "k1", True)
+    assert result.status == ledger.FAILED_TRANSIENT
+    assert str(result.message.content) == (
+        "Tool failed: timed out after 0.05 seconds. The result is unknown: the action may or may not have been done."
+    )
 
 
 async def test_timeout_of_idempotent_write_is_retried_with_the_same_key(ledger_tools):

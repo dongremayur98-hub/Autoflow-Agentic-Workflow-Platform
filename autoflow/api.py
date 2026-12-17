@@ -9,7 +9,7 @@ from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel, StringConstraints
 
 from autoflow.db import add_workflow, close_db, init_db, list_workflows
-from autoflow.graph import config_for, graph, prepare_resume, workflow_status
+from autoflow.graph import config_for, graph, workflow_status
 from autoflow.mcp_client import close_tools, connect_tools
 from autoflow.state import WorkflowState
 
@@ -77,13 +77,13 @@ async def workflow_out(workflow_id: str, error: str | None = None) -> WorkflowOu
     )
 
 
-async def claim(workflow_id: str, wanted: str, interrupt_id: str | None = None) -> None:
+async def claim(workflow_id: str, wanted: tuple[str, ...], interrupt_id: str | None = None) -> None:
     async with running_lock:
         workflow = await workflow_out(workflow_id)
         if workflow.status == "not found":
             raise HTTPException(404, "Workflow not found")
-        if workflow.status != wanted:
-            raise HTTPException(409, f"Workflow is {workflow.status}, not {wanted}")
+        if workflow.status not in wanted:
+            raise HTTPException(409, f"Workflow is {workflow.status}, not {wanted[0]}")
         # An answer approves only what the client was shown, not whatever is pending by the time it arrives.
         if interrupt_id is not None and interrupt_id != workflow.interrupt_id:
             raise HTTPException(409, "That approval is out of date; reload the workflow")
@@ -94,8 +94,6 @@ async def run(workflow_id: str, payload: WorkflowState | Command | None) -> Work
     running.add(workflow_id)
     error = None
     try:
-        if payload is None:
-            await prepare_resume(graph, config_for(workflow_id))
         await graph.ainvoke(payload, config_for(workflow_id))
     except Exception as e:
         error = str(e)
@@ -134,11 +132,11 @@ async def get_workflow(workflow_id: str) -> WorkflowOut:
 
 @app.post("/workflows/{workflow_id}/answer")
 async def answer_workflow(workflow_id: str, body: Answer) -> WorkflowOut:
-    await claim(workflow_id, "awaiting approval", body.interrupt_id)
+    await claim(workflow_id, ("awaiting approval", "needs reconciliation"), body.interrupt_id)
     return await run(workflow_id, Command(resume=body.answer))
 
 
 @app.post("/workflows/{workflow_id}/resume")
 async def resume_workflow(workflow_id: str) -> WorkflowOut:
-    await claim(workflow_id, "stopped")
+    await claim(workflow_id, ("stopped",))
     return await run(workflow_id, None)
