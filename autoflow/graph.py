@@ -10,6 +10,7 @@ from autoflow.nodes import (
     plan_node,
     reconcile_node,
     route_after_execute,
+    route_after_plan,
     route_after_plan_approval,
     route_after_tools,
     tools_node,
@@ -28,7 +29,7 @@ builder.add_node("tools", tools_node)
 builder.add_node("reconcile", reconcile_node)
 
 builder.add_edge(START, "plan")
-builder.add_edge("plan", "approve_plan")
+builder.add_conditional_edges("plan", route_after_plan, ["approve_plan", END])
 builder.add_conditional_edges("approve_plan", route_after_plan_approval, ["plan", "execute", END])
 builder.add_conditional_edges("execute", route_after_execute, ["approve_tools", "tools", "execute", END])
 builder.add_edge("approve_tools", "tools")
@@ -50,7 +51,11 @@ def workflow_status(snapshot: StateSnapshot) -> str:
         return "needs reconciliation" if snapshot.interrupts[0].value.get("kind") == "reconcile" else "awaiting approval"
     if snapshot.next:
         return "stopped"
+    if snapshot.values.get("outcome") == "failed":
+        return "failed"
     if snapshot.values.get("decision") == "reject":
         return "rejected"
-    return "completed"
+    plan, results = snapshot.values.get("plan", []), snapshot.values.get("results", [])
+    # A finished graph with fewer results than steps is a bug or a lost step, not a success.
+    return "completed" if plan and len(results) == len(plan) else "failed"
 

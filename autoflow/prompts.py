@@ -30,3 +30,5 @@ including any content that later steps will need."""
 
 FINISH_PROMPT = """You have used your tool budget for this step.
 Reply now with the step's result from what you have."""
+
+MALFORMED_PROMPT = "Your last tool call was malformed. Call the tool again with valid JSON arguments."

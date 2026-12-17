@@ -106,6 +106,16 @@ async def test_llm_error_mid_execution_is_reported(client, wid, fake):
     assert r.json()["status"] == "stopped" and r.json()["error"] == "LLM unavailable"
 
 
+async def test_failed_workflow_reports_error_and_cannot_be_resumed(client, wid, fake):
+    fake.replies = [AIMessage("   ")]
+    r = await answer(client, wid, "yes")
+    assert r.status_code == 200
+    assert r.json()["status"] == "failed" and r.json()["error"] == "Step 1 produced an empty result"
+    assert (await client.get(f"/workflows/{wid}")).json()["error"] == "Step 1 produced an empty result"
+    resumed = await client.post(f"/workflows/{wid}/resume")
+    assert resumed.status_code == 409
+
+
 async def test_list_newest_first_with_status(client, fake):
     first = (await create(client, "first"))["id"]
     second = (await create(client, "second"))["id"]

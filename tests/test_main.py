@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 import main
+from autoflow.db import SchemaOutOfDate
 from autoflow.graph import builder
 from autoflow.mcp_client import ToolServerError
 
@@ -179,6 +180,28 @@ async def test_tool_approval_is_shown_and_answered(fake, fake_tools, monkeypatch
     assert "The workflow wants to run:" in out
     assert '  save({"text": "x"})' in out
     assert "## save it\nsaved" in out
+
+
+async def test_failed_workflow_prints_the_reason(fake, monkeypatch, capsys):
+    fake.steps = []
+    answers(monkeypatch)
+    await main.drive(uuid4().hex, request="do x")
+    out = capsys.readouterr().out
+    assert "Workflow failed: The plan is empty" in out
+
+
+async def test_out_of_date_schema_prints_the_message_and_exits_1(monkeypatch, capsys):
+    async def outdated(*args):
+        raise SchemaOutOfDate("Database schema is out of date. Run: uv run alembic upgrade head")
+
+    async def nothing(*args):
+        pass
+
+    monkeypatch.setattr(main, "init_db", outdated)
+    monkeypatch.setattr(main, "close_db", nothing)
+    monkeypatch.setattr(main, "close_tools", nothing)
+    assert await main.run([]) == 1
+    assert capsys.readouterr().out.strip() == "Database schema is out of date. Run: uv run alembic upgrade head"
 
 
 async def test_unstartable_mcp_server_prints_one_line(monkeypatch, capsys):
