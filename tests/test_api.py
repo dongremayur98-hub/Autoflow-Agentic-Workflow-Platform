@@ -85,3 +85,11 @@ def test_llm_error_mid_execution_is_reported(wid, fake):
     r = client.post(f"/workflows/{wid}/answer", json={"answer": "yes"})
     assert r.status_code == 200
     assert r.json()["status"] == "stopped" and r.json()["error"] == "LLM unavailable"
+
+
+def test_list_newest_first_with_status(fake):
+    first = client.post("/workflows", json={"request": "first"}).json()["id"]
+    second = client.post("/workflows", json={"request": "second"}).json()["id"]
+    client.post(f"/workflows/{first}/answer", json={"answer": "yes"})
+    rows = client.get("/workflows").json()
+    assert [(w["id"], w["status"]) for w in rows] == [(second, "awaiting approval"), (first, "completed")]

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Annotated
 from uuid import uuid4
 
@@ -6,7 +7,7 @@ from fastapi import FastAPI, HTTPException
 from langgraph.types import Command
 from pydantic import BaseModel, StringConstraints
 
-from autoflow.db import add_workflow, init_db, pool
+from autoflow.db import add_workflow, init_db, list_workflows, pool
 from autoflow.graph import config_for, graph, workflow_status
 from autoflow.state import WorkflowState
 
@@ -28,6 +29,13 @@ class WorkflowOut(BaseModel):
     plan: list[str]
     results: list[str]
     error: str | None = None
+
+
+class WorkflowSummary(BaseModel):
+    id: str
+    request: str
+    status: str
+    created_at: datetime
 
 
 @asynccontextmanager
@@ -65,6 +73,19 @@ def create_workflow(body: NewWorkflow) -> WorkflowOut:
     workflow_id = uuid4().hex
     add_workflow(workflow_id, body.request)
     return run(workflow_id, WorkflowState(request=body.request))
+
+
+@app.get("/workflows")
+def get_workflows() -> list[WorkflowSummary]:
+    return [
+        WorkflowSummary(
+            id=w.id,
+            request=w.request,
+            status=workflow_status(graph.get_state(config_for(w.id))),
+            created_at=w.created_at,
+        )
+        for w in list_workflows()
+    ]
 
 
 @app.get("/workflows/{workflow_id}")
