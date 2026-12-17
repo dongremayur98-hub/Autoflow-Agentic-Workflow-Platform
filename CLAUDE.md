@@ -20,16 +20,16 @@ An AI platform that takes a business request, plans it, gets human approval, and
 
 ## Layout (target)
 ```
-autoflow/  __init__.py config.py approvals.py policy.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
+autoflow/  __init__.py config.py approvals.py auth.py policy.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
-alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py 0002_tool_executions.py 0005_approvals.py 0004_actors.py 0003_audit_events.py
-tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `anyio_backend`) helpers.py (`answer_pending`) test_graph.py test_db.py test_migrations.py test_ledger.py test_audit.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py test_approvals.py test_auth.py
+alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py 0002_tool_executions.py 0003_audit_events.py 0004_actors.py 0005_approvals.py
+tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `anyio_backend`) helpers.py (`answer_pending`) test_graph.py test_db.py test_migrations.py test_ledger.py test_audit.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py test_approvals.py test_auth.py test_policy.py test_phase3_acceptance.py (one end-to-end test per phase 3 acceptance line)
 docs/superpowers/specs/   # design docs
 docs/superpowers/plans/   # one plan per phase
 ```
-Built so far: everything in the layout above.
+Built so far: everything in the layout above, including upgrade phase 3 (security and approvals).
 
 ## Graph (phases 1 and 4, reliability task 5)
 `plan → approve_plan → execute ⇄ (approve_tools →) tools (⇄ reconcile)`; `execute` moves to the next step or `END` when a step's reply has no tool calls; `tools` goes to `END` when the execution gate fails the workflow (`route_after_tools`).
@@ -49,7 +49,7 @@ Built so far: everything in the layout above.
 
 ## Call checks (phase 3, task 3)
 - `policy.check_call(tool, args)` runs in `tools_node` before the ledger: (1) validates args against `tool.args_schema` when it is a `dict` (MCP tools), (2) applies the tool policy's `ArgRule`s: https-only `schemes`, no userinfo, a host, and with `block_private` every resolved address (`policy.resolve`, patchable) must be public (IPv4-mapped IPv6 unwrapped; a resolution failure refuses). It returns a short reason or `None`.
-- A refused call becomes an error `ToolMessage("Refused: <reason>")` and an unknown tool `"Unknown tool: <name>"`; both write a `tool_refused` audit event (reason and tool, never args) and create no ledger row. `needs_approval` is false for an unknown tool, so it goes straight to `tools`.
+- A refused call becomes an error `ToolMessage("Refused: <reason>")` and an unknown tool `"Unknown tool: <name>"`; both write a `tool_refused` audit event (reason and tool, never args) and create no ledger row. `approval_reasons` skips an unknown tool, so it goes straight to `tools`.
 - Known limit: DNS rebinding and redirects. The check resolves once; `fetch` resolves again and follows redirects.
 
 ## Persistence (phase 2)
@@ -109,7 +109,7 @@ Built so far: everything in the layout above.
 - Known limits: an expired approval can only be denied by `/resume` after a decide attempt has marked it `expired` (a row past `expires_at` that nobody tried to decide stays `pending` and `/resume` returns 409); `cancel` arrives in Phase 4.
 - Endpoints are `async def`. Requests block until the graph pauses or ends; approving waits until the next pause or the end.
 - Every workflow response is `WorkflowOut` (id, request, status, plan, results, pending, interrupt_id, error); `error` falls back to the state's `error`, so `failed` and `needs reconciliation` workflows show their reason (the CLI prints `Workflow failed: <error>`). `pending` is the interrupt payload (`kind` "plan", "tool" or "reconcile"; plan and tool payloads include `approval_id` and `payload_hash`, which a client echoes to decide). An LLM error returns 200 with status `stopped` (or `failed` for a permanent rejection such as a bad key) and `error` set, not a 500.
-- The lifespan runs `init_db(graph)` and `connect_tools()` at startup, and `close_tools()` and `close_db()` at shutdown. Interactive docs: `/docs`.
+- The lifespan runs `init_db(graph)` and `connect_tools()` at startup, and `close_tools()` and `close_db()` at shutdown. Interactive docs: `/docs`. FastAPI's `/docs`, `/openapi.json` and `/redoc` are deliberately unauthenticated (they only describe the API; every workflow endpoint needs a key).
 - While a request is executing a workflow, the API reports status `running` (an in-process `running` set). `claim(id, wanted_statuses, interrupt_id=None, settled_approval=False)` (a tuple; the 409 message names the first) is the one guard for the approval, reconcile and resume endpoints: under an `asyncio.Lock` it checks the status (and the interrupt id; `settled_approval` also accepts `awaiting approval` whose approval row is no longer pending), marks the workflow running and returns its `WorkflowOut`, so "check, then mark running" is atomic and a double-clicked decision or resume gets 409 instead of running twice. This only holds for a single uvicorn worker; multiple workers would need a Postgres advisory lock (the approvals CAS still lets only one decision win).
 
 ## MCP tools (phase 4)
@@ -146,6 +146,7 @@ Built so far: everything in the layout above.
 - Migrate the database: `uv run alembic upgrade head` (`alembic.ini` uses `%(here)s`, so `alembic -c <path>/alembic.ini` works from any directory) (run it first on a new or behind database) · new migration: `uv run alembic revision --autogenerate -m "..."`
 - Run the CLI: `uv run python main.py` (new workflow) · `main.py history` · `main.py open <id>` (on a `stopped` workflow it asks "Resume?" first, then continues; on `needs reconciliation` it lists the calls and asks `retry / skip / done <what the result was>`)
 - Run the API: `uv run uvicorn autoflow.api:app --reload`, then open http://127.0.0.1:8000/docs (every request needs `Authorization: Bearer <key>`; make a key with `uv run python -m autoflow.auth create <name> <role>`)
+- Print the pins for `mcp_servers.json` after a deliberate server upgrade: `uv run python -m autoflow.policy hashes`
 - MCP servers start automatically with `new`, `open` and the API; the fetch server needs `uvx` (ships with uv) and network on first run.
 - Tests: `uv run pytest`
 - Type check: `uv run pyright`
@@ -162,6 +163,6 @@ Built so far: everything in the layout above.
 - Decided against: ECC (everything-claude-code). It is too large and overlaps with superpowers.
 
 ## Phases
-0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history ✅ · 3 FastAPI ✅ · 4 MCP tools ✅ · 5 retries and recovery ✅ · 6 tests and logging (superseded by roadmap phases 3 to 6) · upgrade phase 2 (execution reliability) ✅
+0 setup ✅ · 1 core graph in the CLI (plan → approve → execute) ✅ · 2 Postgres checkpointer + history ✅ · 3 FastAPI ✅ · 4 MCP tools ✅ · 5 retries and recovery ✅ · 6 tests and logging (superseded by roadmap phases 3 to 6) · upgrade phase 2 (execution reliability) ✅ · upgrade phase 3 (security and approvals) ✅
 
-Upgrade roadmap (reliability, security, approvals, backend, observability, portfolio): `docs/superpowers/specs/2026-12-17-reliability-upgrade-roadmap.md`. Upgrade phase 2 (execution reliability) is done; its plan is `docs/superpowers/plans/2026-12-17-upgrade-phase-2-execution-reliability.md`. Upgrade phase 3 (security and approvals) is planned, not started: `docs/superpowers/plans/2026-12-17-upgrade-phase-3-security-and-approvals.md` (part A tool security, part B identity and approvals). After it: roadmap phases 4 to 6 (backend and database, observability, production readiness).
+Upgrade roadmap (reliability, security, approvals, backend, observability, portfolio): `docs/superpowers/specs/2026-12-17-reliability-upgrade-roadmap.md`. Upgrade phase 2 (execution reliability) is done; its plan is `docs/superpowers/plans/2026-12-17-upgrade-phase-2-execution-reliability.md`. Upgrade phase 3 (security and approvals) is done; its plan is `docs/superpowers/plans/2026-12-17-upgrade-phase-3-security-and-approvals.md` and `tests/test_phase3_acceptance.py` proves each acceptance line. Not done in phase 3 (listed as non-goals): notes server on its own DB role, `tool_name_prefix`, separation of duties. Next: roadmap phases 4 to 6 (backend and database, observability, production readiness).

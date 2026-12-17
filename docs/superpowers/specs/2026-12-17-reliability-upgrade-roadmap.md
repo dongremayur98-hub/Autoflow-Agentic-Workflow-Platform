@@ -168,6 +168,8 @@ Acceptance (all as real tests):
 - All 92 existing tests pass (edits only where behaviour intentionally changes, each listed).
 
 ### Phase 3: Security and human approval
+
+**Status: done** (2026-12-17). Acceptance is proven by `tests/test_phase3_acceptance.py`.
 Steps: `policy.py` + allowlist + per-tool class/timeouts/arg rules; interceptor for validation, output cap, untrusted-output envelope; taint rule; schema pinning; fetch pinned and private-range blocked; `actors`/`auth.py`; `approvals` table and hash-bound flow (API + CLI); gate in `tools_node`; notes server on its own DB role; audit events for every decision.
 Acceptance:
 - Unlisted tool is not visible to the LLM; unknown tool call refused and audited.
