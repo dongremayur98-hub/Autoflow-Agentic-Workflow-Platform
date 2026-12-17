@@ -471,4 +471,24 @@ async def test_empty_provider_call_ids_still_get_distinct_keys(fake, ledger_tool
     config, _ = await approved(graph)
     assert ledger_tools.invocations["lookup"] == 2
     assert len({r.idempotency_key for r in await ledger_rows(config)}) == 2
+    ids = [m.tool_call_id for m in tool_messages(fake)]
+    assert all(ids) and len(set(ids)) == 2
     assert workflow_status(await graph.aget_state(config)) == "completed"
+
+
+async def test_reconcile_with_empty_call_ids_still_runs_the_retry(fake, ledger_tools, quick_timeout, graph):
+    fake.steps = ["save twice"]
+    fake.replies = [calls(tc("save", {"text": "a"}, ""), tc("slow_save", {"text": "b"}, "")), AIMessage("step done")]
+    config, _ = await approved(graph)
+    await graph.ainvoke(Command(resume="yes"), config)
+    assert workflow_status(await graph.aget_state(config)) == "needs reconciliation"
+    result = await graph.ainvoke(Command(resume="retry"), config)
+    assert ledger_tools.invocations["slow_save"] == 2
+    assert result["__interrupt__"][0].value["kind"] == "reconcile"  # the retry timed out too
+    await graph.ainvoke(Command(resume="done saved as b"), config)
+    assert workflow_status(await graph.aget_state(config)) == "completed"
+    assert len({r.idempotency_key for r in await ledger_rows(config)}) == 2
+    messages = tool_messages(fake)
+    assert [m.content for m in messages] == ["saved", "saved as b"]
+    ids = [m.tool_call_id for m in messages]
+    assert all(ids) and len(set(ids)) == 2

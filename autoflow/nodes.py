@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolCall, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END
@@ -84,6 +86,9 @@ async def execute_node(state: WorkflowState) -> dict:
         reply = await model.ainvoke(conversation)
 
     if isinstance(reply, AIMessage) and reply.tool_calls and not at_cap:
+        # Answers are matched to calls by id; an empty id would make every empty-id call look answered at once.
+        for call in reply.tool_calls:
+            call["id"] = call["id"] or f"call_{uuid4().hex}"
         return {"messages": new + [reply], "tool_rounds": state.tool_rounds + 1}
     return {
         "results": state.results + [reply.text],
