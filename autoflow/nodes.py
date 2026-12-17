@@ -51,6 +51,7 @@ def is_transient(exc: Exception) -> bool:
 
 def is_permanent(exc: Exception) -> bool:
     # A rejected request (bad key, bad request) can't be fixed by retrying or resuming, so it ends the workflow.
+    # `not is_transient` only excludes 408/409/429 from the 4xx range.
     status = getattr(exc, "status_code", None)
     return isinstance(status, int) and 400 <= status <= 499 and not is_transient(exc)
 
@@ -214,7 +215,7 @@ def route_after_plan_approval(state: WorkflowState) -> str:
         return "plan"
     if state.decision == "reject":
         return END
-    return "execute" if state.plan else END
+    return "execute"
 
 
 def route_after_tools(state: WorkflowState) -> str:

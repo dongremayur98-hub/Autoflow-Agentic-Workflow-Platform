@@ -42,6 +42,12 @@ def count_notes() -> int:
         return conn.execute(text("SELECT count(*) FROM notes")).scalar_one()
 
 
+def test_empty_or_blank_key_is_treated_as_no_key():
+    ids = {save_note("t", "b", idempotency_key=key)["id"] for key in ("", "", "  ", "  ", None)}
+    assert len(ids) == 5
+    assert count_notes() == 5
+
+
 def test_same_key_saves_one_note():
     first = save_note("t", "b", idempotency_key="k1")
     again = save_note("t", "b", idempotency_key="k1")

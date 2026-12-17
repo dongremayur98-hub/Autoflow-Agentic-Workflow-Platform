@@ -20,8 +20,13 @@ pytestmark = pytest.mark.anyio
 
 @pytest.fixture(autouse=True)
 def fast(monkeypatch):
-    monkeypatch.setattr(execution, "TOOL_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(execution, "TOOL_TIMEOUT_SECONDS", 0.3)
     monkeypatch.setattr(execution, "BACKOFF_BASE", 0.001)
+
+
+@pytest.fixture
+def short_timeout(monkeypatch):
+    monkeypatch.setattr(execution, "TOOL_TIMEOUT_SECONDS", 0.05)
 
 
 async def run(name: str, args: dict, key: str, safe: bool):
@@ -133,7 +138,7 @@ async def test_server_reported_error_message_is_permanent(ledger_tools):
     assert (await row_for("k1")).error == "No note with id 9"
 
 
-async def test_timeout_after_write_side_effect_is_outcome_unknown(ledger_tools):
+async def test_timeout_after_write_side_effect_is_outcome_unknown(ledger_tools, short_timeout):
     _, result = await run("slow_save", {"text": "hi"}, "k1", False)
     assert ledger_tools.calls == [("slow_save", {"text": "hi"})]
     assert result.status == ledger.OUTCOME_UNKNOWN
@@ -144,7 +149,7 @@ async def test_timeout_after_write_side_effect_is_outcome_unknown(ledger_tools):
     assert (await row_for("k1")).status == ledger.OUTCOME_UNKNOWN
 
 
-async def test_idempotent_write_that_always_times_out_says_the_result_is_unknown(ledger_tools, monkeypatch):
+async def test_idempotent_write_that_always_times_out_says_the_result_is_unknown(ledger_tools, short_timeout, monkeypatch):
     async def stuck(text: str, idempotency_key: str) -> str:
         await asyncio.sleep(5)
         return "saved"
@@ -159,7 +164,7 @@ async def test_idempotent_write_that_always_times_out_says_the_result_is_unknown
     )
 
 
-async def test_timeout_of_idempotent_write_is_retried_with_the_same_key(ledger_tools):
+async def test_timeout_of_idempotent_write_is_retried_with_the_same_key(ledger_tools, short_timeout):
     ledger_tools.slow_first = True
     _, result = await run("save_once", {"text": "hi"}, "k1", True)
     assert result.status == ledger.SUCCEEDED

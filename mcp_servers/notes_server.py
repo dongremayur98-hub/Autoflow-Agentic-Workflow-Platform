@@ -67,7 +67,8 @@ def read_note(note_id: int) -> dict:
 def save_note(title: str, body: str, idempotency_key: str | None = None) -> dict:
     """Save a new note and return its id."""
     with Session(engine) as session:
-        if idempotency_key is None:
+        # An empty or blank key is no key; otherwise every such save would collapse into one note.
+        if not idempotency_key or not idempotency_key.strip():
             note = Note(title=title, body=body)
             session.add(note)
             session.commit()
