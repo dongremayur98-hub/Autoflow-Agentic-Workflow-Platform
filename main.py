@@ -16,12 +16,20 @@ async def ask(prompt: str) -> str:
     loop = asyncio.get_running_loop()
     answer: asyncio.Future[str] = loop.create_future()
 
+    def deliver(line: str | None, error: BaseException | None):
+        if answer.done():
+            return
+        if error is not None:
+            answer.set_exception(error)
+        else:
+            answer.set_result(line or "")
+
     def read():
+        # Pass values as arguments: a closure over `e` breaks, as Python deletes it when the except block ends.
         try:
-            line = input(prompt)
-            loop.call_soon_threadsafe(lambda: answer.done() or answer.set_result(line))
+            loop.call_soon_threadsafe(deliver, input(prompt), None)
         except BaseException as e:
-            loop.call_soon_threadsafe(lambda: answer.done() or answer.set_exception(e))
+            loop.call_soon_threadsafe(deliver, None, e)
 
     threading.Thread(target=read, daemon=True).start()
     return await answer

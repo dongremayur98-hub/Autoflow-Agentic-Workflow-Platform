@@ -1,4 +1,5 @@
 import asyncio
+import time
 from uuid import uuid4
 
 import pytest
@@ -68,3 +69,16 @@ async def test_approve_prints_results(fake, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "## research the market\nresult 1" in out
     assert "## write the memo\nresult 2" in out
+
+
+async def test_ask_passes_input_errors_through_even_if_the_loop_is_slow(monkeypatch):
+    def fail(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", fail)
+    task = asyncio.create_task(main.ask("> "))
+    await asyncio.sleep(0)
+    # Hold the loop so the reader thread finishes its except block before the loop runs its callback.
+    time.sleep(0.2)
+    with pytest.raises(EOFError):
+        await asyncio.wait_for(task, 2)
