@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
-from alembic.config import Config
+from tests.helpers import alembic_config
 from alembic.migration import MigrationContext
 from sqlalchemy import create_engine, text
 
@@ -21,14 +21,14 @@ def sync_engine():
 
 
 def test_models_and_migrations_agree(sync_engine):
-    command.upgrade(Config(ALEMBIC_INI), "head")
+    command.upgrade(alembic_config(ALEMBIC_INI), "head")
     with sync_engine.connect() as conn:
         context = MigrationContext.configure(conn, opts={"include_object": include_in_migrations})
         assert compare_metadata(context, Base.metadata) == []
 
 
 def test_downgrade_one_step_and_back():
-    config = Config(ALEMBIC_INI)
+    config = alembic_config(ALEMBIC_INI)
     command.upgrade(config, "head")
     try:
         command.downgrade(config, "-1")
@@ -37,7 +37,7 @@ def test_downgrade_one_step_and_back():
 
 
 def test_baseline_adopts_an_existing_workflows_table(sync_engine):
-    config = Config(ALEMBIC_INI)
+    config = alembic_config(ALEMBIC_INI)
     command.upgrade(config, "head")
     try:
         command.downgrade(config, "base")
@@ -78,7 +78,7 @@ TIMESTAMP_COLUMNS = [
 
 
 def test_workflow_lifecycle_columns_exist(sync_engine):
-    command.upgrade(Config(ALEMBIC_INI), "head")
+    command.upgrade(alembic_config(ALEMBIC_INI), "head")
     with sync_engine.connect() as conn:
         rows = conn.execute(
             text(
@@ -93,7 +93,7 @@ def test_workflow_lifecycle_columns_exist(sync_engine):
 
 
 def test_timestamps_are_timezone_aware(sync_engine):
-    command.upgrade(Config(ALEMBIC_INI), "head")
+    command.upgrade(alembic_config(ALEMBIC_INI), "head")
     with sync_engine.connect() as conn:
         for table, column in TIMESTAMP_COLUMNS:
             data_type = conn.execute(
@@ -104,7 +104,7 @@ def test_timestamps_are_timezone_aware(sync_engine):
 
 
 def test_existing_workflows_are_backfilled_stopped(sync_engine):
-    config = Config(ALEMBIC_INI)
+    config = alembic_config(ALEMBIC_INI)
     command.upgrade(config, "head")
     try:
         command.downgrade(config, "0005")
@@ -124,7 +124,7 @@ def test_existing_workflows_are_backfilled_stopped(sync_engine):
 
 
 def test_existing_audit_and_approval_rows_survive_the_conversion(sync_engine):
-    config = Config(ALEMBIC_INI)
+    config = alembic_config(ALEMBIC_INI)
     command.upgrade(config, "head")
     try:
         command.downgrade(config, "0005")
@@ -152,7 +152,7 @@ def test_existing_audit_and_approval_rows_survive_the_conversion(sync_engine):
 
 
 def test_upgrade_from_an_empty_schema(sync_engine):
-    config = Config(ALEMBIC_INI)
+    config = alembic_config(ALEMBIC_INI)
     command.upgrade(config, "head")
     try:
         command.downgrade(config, "base")
@@ -165,7 +165,7 @@ def test_upgrade_from_an_empty_schema(sync_engine):
 
 
 def test_timestamp_values_keep_their_wall_clock_through_the_conversion(sync_engine):
-    config = Config(ALEMBIC_INI)
+    config = alembic_config(ALEMBIC_INI)
     wall = "2026-01-02 03:04:05"
     probes = [("approvals", "expires_at"), ("audit_events", "ts"), ("workflows", "created_at")]
 
@@ -201,3 +201,16 @@ def test_timestamp_values_keep_their_wall_clock_through_the_conversion(sync_engi
             conn.execute(text("TRUNCATE audit_events"))
             conn.execute(text("DELETE FROM approvals WHERE id = 'mig-ts'"))
             conn.execute(text("DELETE FROM workflows WHERE id = 'mig-ts'"))
+
+
+def test_migrations_leave_root_handlers_alone():
+    import logging
+
+    root = logging.getLogger()
+    sentinel = logging.NullHandler()
+    root.addHandler(sentinel)
+    try:
+        command.upgrade(alembic_config(ALEMBIC_INI), "head")
+        assert sentinel in root.handlers
+    finally:
+        root.removeHandler(sentinel)

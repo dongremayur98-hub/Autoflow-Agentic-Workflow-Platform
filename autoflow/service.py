@@ -1,15 +1,18 @@
 import asyncio
+import logging
 from typing import Literal
 
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
-from autoflow import approvals, audit, config, workflows
+from autoflow import approvals, audit, config, observability, workflows
 from autoflow.graph import config_for, run_graph, workflow_status
 from autoflow.models import Workflow
 from autoflow.nodes import reconcile_answer
 from autoflow.state import WorkflowState
 from autoflow.workflows import Claim, Fence, LeaseLost
+
+log = logging.getLogger("autoflow.service")
 
 STORABLE = (
     workflows.AWAITING,
@@ -46,6 +49,13 @@ async def heartbeat_loop(fence: Fence) -> None:
 
 async def run_graph_once(graph: CompiledStateGraph, claim: Claim) -> tuple[str, str | None] | None:
     fence = claim.fence
+    with observability.bind(workflow_id=fence.workflow_id, run_attempt=fence.attempt):
+        return await run_bound(graph, claim)
+
+
+async def run_bound(graph: CompiledStateGraph, claim: Claim) -> tuple[str, str | None] | None:
+    fence = claim.fence
+    log.info("run started (owner %s)", fence.owner)
     run_config = config_for(fence.workflow_id, fence)
     if not (await graph.aget_state(run_config)).values:
         payload = WorkflowState(request=claim.workflow.request)
@@ -57,15 +67,18 @@ async def run_graph_once(graph: CompiledStateGraph, claim: Claim) -> tuple[str, 
     try:
         await run_graph(graph, payload, run_config)
     except LeaseLost:
+        log.warning("run lost its lease")
         return None
     except Exception as e:
         # Class name only: a message can carry tool args, URLs or tokens.
         error_code = audit.safe_label(type(e).__name__)
+        log.error("run failed: %s", error_code)
         await audit.record("run_failed", workflow_id=fence.workflow_id, error_class=error_code)
     status = workflow_status(await graph.aget_state(run_config))
     if status not in STORABLE:
         # "not found": nothing was checkpointed. After an error it is resumable from scratch; without one it is a bug.
         status, error_code = (workflows.STOPPED, error_code) if error_code else (workflows.FAILED, "NoState")
+    log.info("run ended with status %s", status)
     return status, error_code
 
 
@@ -75,6 +88,7 @@ async def run_claimed(graph: CompiledStateGraph, claim: Claim) -> str | None:
     try:
         await asyncio.wait({run, beat}, return_when=asyncio.FIRST_COMPLETED)
         if not run.done():
+            log.warning("lease lost: heartbeat ended, cancelling run of %s", claim.fence.workflow_id)
             run.cancel()
             await asyncio.gather(run, return_exceptions=True)
             beat.result()

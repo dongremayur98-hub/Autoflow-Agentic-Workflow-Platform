@@ -3,7 +3,7 @@ from langgraph.checkpoint.base import empty_checkpoint
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from autoflow import approvals, audit, ledger
+from autoflow import approvals, audit, ledger, runlog
 from autoflow.db import engine
 from autoflow.retention import purge_finished
 
@@ -31,6 +31,7 @@ async def give_children(database, workflow_id: str) -> None:
     await ledger.begin("key-" + workflow_id, workflow_id, 0, "save", {}, True)
     await approvals.request(workflow_id, approvals.PLAN, 0, {"steps": []})
     await audit.record("test_event", workflow_id=workflow_id)
+    await runlog.record("node", "plan", workflow_id=workflow_id)
     config = {"configurable": {"thread_id": workflow_id, "checkpoint_ns": ""}}
     await database.aput(config, empty_checkpoint(), {"step": -1}, {})
 
@@ -48,7 +49,7 @@ async def test_purge_removes_old_finished_workflows_and_everything_under_them(da
     await add_workflow("ret-old", "completed", 40)
     await give_children(database, "ret-old")
     assert await purge_finished(database, 30) >= 1
-    for table, column in [("workflows", "id"), ("tool_executions", "workflow_id"), ("approvals", "workflow_id"), ("checkpoints", "thread_id")]:
+    for table, column in [("workflows", "id"), ("tool_executions", "workflow_id"), ("approvals", "workflow_id"), ("run_events", "workflow_id"), ("checkpoints", "thread_id")]:
         assert await count(table, column, "ret-old") == 0, table
     assert await count("audit_events", "workflow_id", "ret-old") == 1
 

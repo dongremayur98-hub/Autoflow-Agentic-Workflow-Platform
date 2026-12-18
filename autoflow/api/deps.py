@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import Depends, Header, HTTPException, Request
 from langgraph.graph.state import CompiledStateGraph
 
-from autoflow import audit, workflows
+from autoflow import audit, observability, workflows
 from autoflow.auth import Actor, find_actor
 from autoflow.models import Workflow
 
@@ -17,7 +17,7 @@ def get_graph(request: Request) -> CompiledStateGraph:
 Graph = Annotated[CompiledStateGraph, Depends(get_graph)]
 
 
-async def current_actor(authorization: str | None = Header(None)) -> Actor:
+async def current_actor(request: Request, authorization: str | None = Header(None)) -> Actor:
     scheme, _, key = (authorization or "").partition(" ")
     if not authorization:
         reason = "missing header"
@@ -26,6 +26,8 @@ async def current_actor(authorization: str | None = Header(None)) -> Actor:
     else:
         actor = await find_actor(key.strip())
         if actor is not None:
+            request.state.actor_name = actor.name
+            observability.set_fields(actor=actor.name)
             return actor
         reason = "unknown key"
     await audit.record("auth_failed", reason=reason)

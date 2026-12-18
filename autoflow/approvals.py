@@ -5,7 +5,7 @@ from datetime import timedelta
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from autoflow import workflows
+from autoflow import runlog, workflows
 from autoflow.config import APPROVAL_TTL_SECONDS
 from autoflow.db import session
 from autoflow.models import Approval
@@ -59,10 +59,13 @@ async def request(workflow_id: str, kind: str, round: int, payload: dict, fence:
             expires_at=func.now() + timedelta(seconds=APPROVAL_TTL_SECONDS),
         )
         .on_conflict_do_nothing(index_elements=["id"])
+        .returning(Approval.id)
     )
     async with session() as s:
         await workflows.check_fence(s, fence)
-        await s.execute(insert_row)
+        created = (await s.execute(insert_row)).scalar() is not None
+    if created:
+        await runlog.record("approval", kind, workflow_id=workflow_id, approval_id=approval)
     async with session() as s:
         row = await s.get(Approval, approval)
     if row is None:

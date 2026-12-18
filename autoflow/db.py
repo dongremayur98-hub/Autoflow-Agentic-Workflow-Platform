@@ -24,7 +24,14 @@ engine = create_async_engine(
     hide_parameters=True,
     pool_size=DB_POOL_SIZE,
     max_overflow=0,
+    # A pooled connection can be killed by a restart or a failover; pre-ping replaces it on checkout.
+    pool_pre_ping=True,
 )
+
+
+async def check_connection(conn: AsyncConnection[DictRow]) -> None:
+    await AsyncConnectionPool.check_connection(conn)  # pyright: ignore[reportArgumentType]  # only runs an empty query; the row type is irrelevant
+
 
 # PostgresSaver requires autocommit and dict rows; prepare_threshold=0 avoids prepared-statement clashes across pooled connections.
 pool: AsyncConnectionPool[AsyncConnection[DictRow]] = AsyncConnectionPool(
@@ -32,6 +39,7 @@ pool: AsyncConnectionPool[AsyncConnection[DictRow]] = AsyncConnectionPool(
     open=False,
     min_size=1,
     max_size=DB_POOL_SIZE,
+    check=check_connection,
     kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
 )
 

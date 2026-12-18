@@ -8,8 +8,8 @@ from autoflow.models import Base, include_in_migrations
 
 config = context.config
 
-# Keep existing loggers: Alembic also runs inside pytest.
-if config.config_file_name is not None:
+# Callers that own logging (tests, the app) set configure_logger=False: fileConfig replaces the root handlers.
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Alembic is a command-line tool, so it uses a sync engine; "async everywhere" doesn't apply.
