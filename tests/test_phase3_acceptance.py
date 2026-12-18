@@ -254,8 +254,10 @@ def bearer(key: str) -> dict:
     return {"Authorization": f"Bearer {key}"}
 
 
+# The worker runs the plan step: POST /workflows only queues the workflow.
 @pytest.fixture
-async def client(actor_keys):
+async def client(actor_keys, app_graph, worker):
+    app.state.graph = app_graph
     async with engine.begin() as conn:
         await conn.execute(text("TRUNCATE audit_events, approvals"))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=bearer(actor_keys["admin"])) as c:
@@ -270,7 +272,9 @@ async def anonymous(actor_keys):
 
 async def new_workflow(client, headers=None) -> tuple[str, dict]:
     wid = (await client.post("/workflows", json={"request": "do x"}, headers=headers)).json()["id"]
-    return wid, (await client.get(f"/workflows/{wid}")).json()["pending"]
+    body = (await client.get(f"/workflows/{wid}", params={"wait": 10})).json()
+    assert body["status"] == "awaiting approval"
+    return wid, body["pending"]
 
 
 def decision(client, wid: str, pending: dict, **override):
