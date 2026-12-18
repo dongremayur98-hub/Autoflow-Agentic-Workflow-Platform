@@ -244,7 +244,7 @@ async def _noop(**kwargs):
 
 
 def test_llm_has_a_request_timeout():
-    assert autoflow.config.llm.request_timeout == autoflow.config.LLM_TIMEOUT_SECONDS  # type: ignore[attr-defined]
+    assert autoflow.config.get_llm().request_timeout == autoflow.config.LLM_TIMEOUT_SECONDS  # type: ignore[attr-defined]
 
 
 async def test_ledger_failure_after_a_successful_call_propagates(ledger_tools, monkeypatch):

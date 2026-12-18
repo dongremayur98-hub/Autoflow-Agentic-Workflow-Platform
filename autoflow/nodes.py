@@ -7,7 +7,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import default_retry_on, interrupt  # pyright: ignore[reportPrivateImportUsage]  # documented API, just not re-exported
 
 from autoflow import approvals, audit, ledger, mcp_client
-from autoflow.config import llm
+from autoflow.config import get_llm
 from autoflow.models import Approval
 from autoflow.execution import execute_call, stored_message
 from autoflow.policy import check_call
@@ -127,7 +127,7 @@ async def plan_node(state: WorkflowState) -> dict:
     prompt = PLANNER_PROMPT.format(request=state.request, revision=revision, tools=tool_list())
     # json_schema uses the provider's native structured output; the default tool-calling mode can return None.
     try:
-        plan = await llm.with_structured_output(Plan, method="json_schema").ainvoke(prompt)
+        plan = await get_llm().with_structured_output(Plan, method="json_schema").ainvoke(prompt)
     except Exception as e:
         if is_permanent(e):
             return rejected(e)
@@ -165,8 +165,9 @@ async def execute_node(state: WorkflowState) -> dict:
     at_cap = state.tool_rounds >= MAX_TOOL_ROUNDS
     try:
         if at_cap:
-            reply = await llm.ainvoke(conversation + [HumanMessage(FINISH_PROMPT)])
+            reply = await get_llm().ainvoke(conversation + [HumanMessage(FINISH_PROMPT)])
         else:
+            llm = get_llm()
             model = llm.bind_tools(mcp_client.tools) if mcp_client.tools else llm
             reply = await model.ainvoke(conversation)
     except Exception as e:
