@@ -3,6 +3,9 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, StringConstraints
 
+StoredStatus = Literal[
+    "queued", "running", "awaiting approval", "needs reconciliation", "stopped", "failed", "rejected", "completed", "cancelled"
+]
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 

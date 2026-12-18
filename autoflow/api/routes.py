@@ -5,21 +5,14 @@ from uuid import uuid4
 from fastapi import APIRouter, Header, HTTPException, Query, Response
 from langgraph.graph.state import CompiledStateGraph
 
-from autoflow import approvals, audit, service, workflows
+from autoflow import service, workflows
 from autoflow.api.deps import SEES_ALL, CurrentActor, Graph, ensure_visible, require_role
-from autoflow.api.schemas import Decision, NewWorkflow, ReconcileAnswer, WorkflowOut, WorkflowSummary
+from autoflow.api.schemas import Decision, NewWorkflow, ReconcileAnswer, StoredStatus, WorkflowOut, WorkflowSummary
 from autoflow.graph import config_for
 from autoflow.models import Workflow
-from autoflow.nodes import reconcile_answer
 
 WAIT_POLL_SECONDS = 0.2
 MAX_KEY_LENGTH = 128
-
-CONFLICTS = {
-    "stale": "The approval does not match what is pending; reload the workflow",
-    "not_pending": "That approval was already decided",
-    "expired": "That approval has expired; resume the workflow to close it",
-}
 
 router = APIRouter()
 
@@ -28,7 +21,10 @@ async def workflow_out(graph: CompiledStateGraph, row: Workflow) -> WorkflowOut:
     snapshot = await graph.aget_state(config_for(row.id))
     values = snapshot.values or {}
     interrupt = snapshot.interrupts[0] if snapshot.interrupts else None
-    stopped = f"Run stopped ({row.error_code}); resume to retry" if row.error_code else None
+    stopped = None
+    # Only a stopped row is resumable, so only there does the hint apply.
+    if row.error_code and row.status == workflows.STOPPED:
+        stopped = f"Run stopped ({row.error_code}); resume to retry"
     return WorkflowOut(
         id=row.id,
         request=row.request,
@@ -71,7 +67,7 @@ async def create_workflow(
 @router.get("/workflows")
 async def get_workflows(
     actor: CurrentActor,
-    status: str | None = None,
+    status: StoredStatus | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[WorkflowSummary]:
@@ -93,96 +89,35 @@ async def read_workflow(
     return await workflow_out(graph, row)
 
 
-async def approval_settled(workflow: WorkflowOut) -> bool:
-    approval_id = (workflow.pending or {}).get("approval_id")
-    row = await approvals.get(approval_id) if approval_id else None
-    return row is not None and row.status != approvals.PENDING
-
-
-async def expect_status(
-    graph: CompiledStateGraph,
-    workflow_id: str,
-    wanted: tuple[str, ...],
-    interrupt_id: str | None = None,
-    settled_approval: bool = False,
-) -> WorkflowOut:
-    workflow = await current_out(graph, workflow_id)
-    # A decided or expired approval whose resume never happened can only be finished by resuming.
-    settled = settled_approval and workflow.status == workflows.AWAITING and await approval_settled(workflow)
-    if workflow.status not in wanted and not settled:
-        raise HTTPException(409, f"Workflow is {workflow.status}, not {wanted[0]}")
-    # An answer applies only to what the client was shown, not whatever is pending by the time it arrives.
-    if interrupt_id is not None and interrupt_id != workflow.interrupt_id:
-        raise HTTPException(409, "That approval is out of date; reload the workflow")
-    return workflow
-
-
-async def run(
-    graph: CompiledStateGraph, workflow_id: str, allowed_from: tuple[str, ...], resume_value: str | None = None
-) -> WorkflowOut:
-    # The lease claim inside run_now is what stops two requests running one workflow.
-    owner = f"api-{uuid4().hex[:8]}"
-    await service.run_now(graph, workflow_id, owner, allowed_from=allowed_from, resume_value=resume_value)
-    return await current_out(graph, workflow_id)
-
-
-@router.post("/workflows/{workflow_id}/approvals/{approval_id}")
+@router.post("/workflows/{workflow_id}/approvals/{approval_id}", status_code=202)
 async def decide_approval(
     workflow_id: str, approval_id: str, body: Decision, actor: CurrentActor, graph: Graph
 ) -> WorkflowOut:
     await require_role(actor, *SEES_ALL, workflow_id=workflow_id)
     await ensure_visible(actor, workflow_id)
-    row = await approvals.get(approval_id)
-    if body.decision == "revise" and row and row.workflow_id == workflow_id and row.kind == approvals.TOOL_BATCH:
-        raise HTTPException(422, "A tool approval can be approved or rejected, not revised")
-
-    async def refuse(reason: str) -> None:
-        label = audit.safe_label(approval_id)
-        await audit.record("approval_refused", workflow_id=workflow_id, actor=actor.name, approval_id=label, reason=reason)
-
-    try:
-        workflow = await expect_status(graph, workflow_id, (workflows.AWAITING,))
-    except HTTPException as e:
-        if e.status_code == 409:
-            # Read again: a concurrent decider may have settled the row since it was read above.
-            now = await approvals.get(approval_id)
-            replayed = now is not None and now.workflow_id == workflow_id and now.status != approvals.PENDING
-            await refuse("replayed" if replayed else "not_awaiting_approval")
-        raise
-    if (workflow.pending or {}).get("approval_id") != approval_id:
-        await refuse("stale_approval_id")
-        raise HTTPException(409, "That approval is out of date")
-    try:
-        await approvals.decide(approval_id, workflow_id, body.decision, body.payload_hash, actor.name, body.feedback)
-    except approvals.ApprovalConflict as e:
-        await refuse(e.reason)
-        raise HTTPException(409, CONFLICTS[e.reason]) from None
-    except approvals.ApprovalNotFound:
-        raise HTTPException(404, "Approval not found") from None
-    await audit.record(
-        "approval_decided", workflow_id=workflow_id, actor=actor.name, approval_id=approval_id, decision=body.decision
+    await service.decide_approval(
+        graph, workflow_id, approval_id, body.decision, body.payload_hash, body.feedback, actor.name
     )
-    return await run(graph, workflow_id, (workflows.AWAITING,), "decided")
+    return await current_out(graph, workflow_id)
 
 
-@router.post("/workflows/{workflow_id}/reconcile")
+@router.post("/workflows/{workflow_id}/reconcile", status_code=202)
 async def reconcile_workflow(workflow_id: str, body: ReconcileAnswer, actor: CurrentActor, graph: Graph) -> WorkflowOut:
     await require_role(actor, *SEES_ALL, workflow_id=workflow_id)
     await ensure_visible(actor, workflow_id)
-    await expect_status(graph, workflow_id, (workflows.RECONCILE,), body.interrupt_id)
-    parsed = reconcile_answer(body.answer)
-    # Only the decision word: the rest of a `done` answer is free text and may hold anything.
-    await audit.record(
-        "reconcile_decided", workflow_id=workflow_id, actor=actor.name, decision=parsed[0] if parsed else "invalid"
-    )
-    return await run(graph, workflow_id, (workflows.RECONCILE,), body.answer)
+    await service.answer_reconcile(graph, workflow_id, body.answer, body.interrupt_id, actor.name)
+    return await current_out(graph, workflow_id)
 
 
-@router.post("/workflows/{workflow_id}/resume")
+@router.post("/workflows/{workflow_id}/resume", status_code=202)
 async def resume_workflow(workflow_id: str, actor: CurrentActor, graph: Graph) -> WorkflowOut:
     await ensure_visible(actor, workflow_id)
-    workflow = await expect_status(graph, workflow_id, (workflows.STOPPED,), settled_approval=True)
-    # The approval node reads its decision from the row; the resume value only wakes it.
-    if workflow.status == workflows.AWAITING:
-        return await run(graph, workflow_id, (workflows.AWAITING,), "decided")
-    return await run(graph, workflow_id, (workflows.STOPPED,))
+    await service.resume(graph, workflow_id)
+    return await current_out(graph, workflow_id)
+
+
+@router.post("/workflows/{workflow_id}/cancel", status_code=202)
+async def cancel_workflow(workflow_id: str, actor: CurrentActor, graph: Graph) -> WorkflowOut:
+    await ensure_visible(actor, workflow_id)
+    await service.cancel(workflow_id, actor.name)
+    return await current_out(graph, workflow_id)

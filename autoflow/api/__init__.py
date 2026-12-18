@@ -13,6 +13,7 @@ from autoflow.api.routes import router
 from autoflow.db import close_db, init_db
 from autoflow.graph import build_graph
 from autoflow.mcp_client import close_tools, connect_tools
+from autoflow.service import ServiceError
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +26,7 @@ CODES = {
     409: "conflict",
     422: "invalid_request",
 }
+SERVICE_STATUS = {"not_found": 404, "conflict": 409, "invalid": 422}
 
 
 @asynccontextmanager
@@ -39,10 +41,12 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         stop.set()
-        if loops is not None:
-            await loops
-        await close_tools()
-        await close_db()
+        try:
+            if loops is not None:
+                await loops
+        finally:
+            await close_tools()
+            await close_db()
 
 
 app = FastAPI(title="Autoflow", lifespan=lifespan)
@@ -71,6 +75,11 @@ async def request_id(request: Request, call_next):
 async def http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
     code = CODES.get(exc.status_code, "error")
     return error_response(request, exc.status_code, code, str(exc.detail), exc.headers)
+
+
+@app.exception_handler(ServiceError)
+async def service_error(request: Request, exc: ServiceError) -> JSONResponse:
+    return error_response(request, SERVICE_STATUS[exc.kind], exc.code, exc.message)
 
 
 @app.exception_handler(RequestValidationError)

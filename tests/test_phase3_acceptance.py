@@ -277,6 +277,12 @@ async def new_workflow(client, headers=None) -> tuple[str, dict]:
     return wid, body["pending"]
 
 
+async def settled(client, wid: str) -> dict:
+    body = (await client.get(f"/workflows/{wid}", params={"wait": 10})).json()
+    assert body["status"] not in ("queued", "running")
+    return body
+
+
 def decision(client, wid: str, pending: dict, **override):
     body = {"decision": "approve", "payload_hash": pending["payload_hash"], "feedback": ""} | override
     return client.post(f"/workflows/{wid}/approvals/{pending['approval_id']}", json=body)
@@ -295,7 +301,8 @@ async def test_wrong_hash_is_409_and_runs_nothing(client, fake):
 
 async def test_replayed_decision_is_409_audited_and_runs_nothing(client, fake):
     wid, pending = await new_workflow(client)
-    assert (await decision(client, wid, pending)).status_code == 200
+    assert (await decision(client, wid, pending)).status_code == 202
+    assert (await settled(client, wid))["status"] == "completed"
     assert len(fake.step_prompts) == 2
     # The first decision stands; the replay is refused before deciding anything, and recorded.
     assert (await decision(client, wid, pending)).status_code == 409
@@ -330,7 +337,8 @@ async def test_unauthenticated_is_401_and_requester_approving_is_403(client, ano
     assert event.actor == "requester" and event.detail == {"needed": ["approver", "admin"]}
     row = await approvals.get(pending["approval_id"])
     assert row is not None and row.status == approvals.PENDING and fake.step_prompts == []
-    assert (await decision(client, wid, pending)).status_code == 200
+    assert (await decision(client, wid, pending)).status_code == 202
+    assert (await settled(client, wid))["status"] == "completed"
 
 
 # 10. If the call changes after it was approved, the gate refuses to run it.

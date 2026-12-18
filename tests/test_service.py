@@ -5,8 +5,9 @@ from langchain_core.messages import AIMessage
 from sqlalchemy import text
 
 import autoflow.config
-from autoflow import audit, service, workflows
+from autoflow import approvals, audit, service, worker, workflows
 from autoflow.db import engine
+from autoflow.graph import config_for
 from autoflow.state import Plan
 from autoflow.workflows import Fence
 
@@ -148,6 +149,105 @@ async def test_run_now_returns_none_when_the_claim_is_refused(fake, app_graph):
 async def test_run_now_claims_and_runs(fake, app_graph):
     await workflows.create("w1", "x")
     assert await service.run_now(app_graph, "w1", "o", allowed_from=(workflows.QUEUED,)) == workflows.AWAITING
+
+
+async def awaiting(app_graph, workflow_id="w1") -> dict:
+    claim = await queued(workflow_id)
+    assert await service.run_claimed(app_graph, claim) == workflows.AWAITING
+    return (await app_graph.aget_state(config_for(workflow_id))).interrupts[0].value
+
+
+async def refused(call) -> service.ServiceError:
+    with pytest.raises(service.ServiceError) as info:
+        await call
+    return info.value
+
+
+def approve(app_graph, pending, actor="alice", workflow_id="w1"):
+    return service.decide_approval(
+        app_graph, workflow_id, pending["approval_id"], "approve", pending["payload_hash"], "", actor
+    )
+
+
+async def test_approve_enqueues_and_a_worker_finishes_the_step(fake, app_graph):
+    pending = await awaiting(app_graph)
+    await approve(app_graph, pending)
+    found = await row()
+    assert (found.status, found.resume_value) == (workflows.QUEUED, "decided")
+    assert fake.step_prompts == []
+    [event] = await audit.events("approval_decided", "w1")
+    assert event.actor == "alice" and event.detail == {"approval_id": pending["approval_id"], "decision": "approve"}
+    assert await worker.run_once(app_graph, "w-a") is True
+    assert (await row()).status == workflows.COMPLETED and len(fake.step_prompts) == 2
+
+
+async def test_decision_errors_carry_kind_and_code(fake, app_graph):
+    pending = await awaiting(app_graph)
+    missing = await refused(approve(app_graph, pending, workflow_id="missing"))
+    assert (missing.kind, missing.code) == ("not_found", "workflow_not_found")
+    stale = await refused(approve(app_graph, pending | {"approval_id": "old"}))
+    assert (stale.kind, stale.code, stale.message) == ("conflict", "stale_approval_id", "That approval is out of date")
+    wrong = await refused(approve(app_graph, pending | {"payload_hash": "0" * 64}))
+    assert (wrong.kind, wrong.code) == ("conflict", "approval_stale")
+    reasons = [e.detail["reason"] for e in await audit.events("approval_refused", "w1")]
+    assert reasons == ["stale_approval_id", "stale"]
+    assert (await row()).status == workflows.AWAITING
+
+
+async def test_decision_recorded_but_workflow_cancelled_meanwhile_is_a_conflict(fake, app_graph, monkeypatch):
+    pending = await awaiting(app_graph)
+    real_decide = approvals.decide
+
+    async def decide_then_cancel(*args, **kwargs):
+        decided = await real_decide(*args, **kwargs)
+        assert await workflows.cancel("w1")
+        return decided
+
+    monkeypatch.setattr(approvals, "decide", decide_then_cancel)
+    error = await refused(approve(app_graph, pending))
+    assert (error.kind, error.code) == ("conflict", "not_awaiting_approval")
+    assert (await row()).status == workflows.CANCELLED
+
+
+async def test_a_resume_racing_a_decision_runs_once(fake, app_graph):
+    pending = await awaiting(app_graph)
+    results = await asyncio.gather(approve(app_graph, pending), service.resume(app_graph, "w1"), return_exceptions=True)
+    assert len([r for r in results if isinstance(r, service.ServiceError)]) == 1
+    found = await row()
+    assert (found.status, found.resume_value) == (workflows.QUEUED, "decided")
+    assert await worker.run_once(app_graph, "w-a") is True
+    assert await worker.run_once(app_graph, "w-a") is False
+    assert (await row()).status == workflows.COMPLETED and len(fake.step_prompts) == 2
+
+
+async def test_two_resumes_of_a_stopped_workflow_enqueue_once(fake, app_graph):
+    fake.failures = [RuntimeError("down")]
+    claim = await queued()
+    assert await service.run_claimed(app_graph, claim) == workflows.STOPPED
+    results = await asyncio.gather(service.resume(app_graph, "w1"), service.resume(app_graph, "w1"), return_exceptions=True)
+    [error] = [r for r in results if isinstance(r, service.ServiceError)]
+    assert (error.kind, error.code, error.message) == ("conflict", "not_stopped", "Workflow is queued, not stopped")
+    found = await row()
+    assert (found.status, found.resume_value) == (workflows.QUEUED, None)
+
+
+async def test_resume_with_a_pending_approval_is_a_conflict(fake, app_graph):
+    await awaiting(app_graph)
+    error = await refused(service.resume(app_graph, "w1"))
+    assert (error.kind, error.code, error.message) == ("conflict", "not_stopped", "Workflow is awaiting approval, not stopped")
+    assert (await refused(service.resume(app_graph, "missing"))).kind == "not_found"
+
+
+async def test_cancel_audits_and_a_second_cancel_is_a_conflict(fake, app_graph):
+    await workflows.create("w1", "do it")
+    await service.cancel("w1", "alice")
+    assert (await row()).status == workflows.CANCELLED
+    [event] = await audit.events("workflow_cancelled", "w1")
+    assert event.actor == "alice"
+    error = await refused(service.cancel("w1", "alice"))
+    assert (error.kind, error.code, error.message) == ("conflict", "not_cancellable", "Workflow is cancelled and can't be cancelled")
+    assert (await refused(service.cancel("missing", "alice"))).kind == "not_found"
+    assert len(await audit.events("workflow_cancelled")) == 1
 
 
 def test_service_error_carries_kind_code_and_message():
