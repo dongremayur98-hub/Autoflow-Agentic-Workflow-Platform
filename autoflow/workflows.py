@@ -171,6 +171,9 @@ async def heartbeat(fence: Fence, ttl_s: float) -> bool:
 
 
 async def finish(fence: Fence, status: str, error_code: str | None = None) -> bool:
+    # A running row with no lease would never be reclaimable.
+    if status == RUNNING:
+        raise ValueError("finish cannot store running")
     stmt = (
         update(Workflow)
         .where(Workflow.id == fence.workflow_id, Workflow.lease_owner == fence.owner, Workflow.run_attempt == fence.attempt)

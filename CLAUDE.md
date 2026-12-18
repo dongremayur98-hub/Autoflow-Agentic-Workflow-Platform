@@ -20,12 +20,12 @@ An AI platform that takes a business request, plans it, gets human approval, and
 
 ## Layout (target)
 ```
-autoflow/  __init__.py config.py nul.py workflows.py models.py approvals.py auth.py policy.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
+autoflow/  __init__.py config.py service.py nul.py workflows.py models.py approvals.py auth.py policy.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
 alembic.ini  migrations/   # schema migrations: env.py, versions/0001_baseline.py 0002_tool_executions.py 0003_audit_events.py 0004_actors.py 0005_approvals.py 0006_workflow_lifecycle.py
-tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `app_graph`, `anyio_backend`) helpers.py (`answer_pending`) test_graph.py test_db.py test_migrations.py test_ledger.py test_audit.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py test_approvals.py test_auth.py test_policy.py test_fencing.py test_phase3_acceptance.py (one end-to-end test per phase 3 acceptance line)
+tests/     conftest.py (env vars, FakeLLM, `fake`, `fake_tools`, `ledger_tools`, `database`, `app_graph`, `anyio_backend`) helpers.py (`answer_pending`) test_graph.py test_db.py test_migrations.py test_ledger.py test_audit.py test_execution.py test_main.py test_api.py test_tools.py test_notes_server.py test_approvals.py test_auth.py test_policy.py test_fencing.py test_service.py test_phase3_acceptance.py (one end-to-end test per phase 3 acceptance line)
 docs/superpowers/specs/   # design docs
 docs/superpowers/plans/   # one plan per phase
 ```
@@ -147,6 +147,12 @@ Built so far: everything in the layout above, including upgrade phase 3 (securit
 - `autoflow/auth.py`: `create_actor(name, role)` returns `(Actor, raw_key)`; the key (`af_` + 32 random bytes) is shown once and only its SHA-256 is stored (no salt: the key is high-entropy). The name is stripped; a blank name, the reserved name `cli` (any case: the CLI decides as `cli`, so an API actor must not pose as the local operator), an unknown role or a duplicate name raises `ValueError`. Known limit (Phase 4): a key can't be revoked or rotated except by deleting the actor row. `find_actor(key)` returns the frozen `Actor` dataclass or `None`.
 - Create actors with `uv run python -m autoflow.auth create <name> <role>`. The first admin is made this way (needs DB access). The CLI uses only the engine, not `init_db`.
 - Test fixture `actor_keys` truncates `actors, workflows CASCADE` and returns raw keys for `requester`, `other_requester`, `approver`, `admin`.
+
+## Service (phase 4, task 7)
+- `autoflow/service.py`: `run_claimed(graph, claim)` runs one claim: a graph task plus a heartbeat task (every `config.LEASE_TTL_SECONDS / 3`, read at call time; `LEASE_TTL_SECONDS` default 30 in `.env`). It passes `config_for(id, fence)` to `run_graph`, then stores the status derived by `workflow_status` through `workflows.finish(fence, ...)` and returns it, or returns `None` when the lease was lost (heartbeat False, `LeaseLost` from a fenced write, or `finish` matched no row); nothing is written then. Both tasks are always cancelled in `finally`.
+- Payload: no checkpoint yet -> `WorkflowState(request=...)`; else `Command(resume=claim.resume_value)` if set; else `None`.
+- Errors: an `Exception` from the graph is caught; stored `error_code` is `audit.safe_label(type(e).__name__)` and a `run_failed` audit event holds only that class name, never the message. `BaseException` propagates and the lease expires. A derived status of `not found` (nothing checkpointed) becomes `stopped` with the error code, or `failed`/`NoState` with no error. `workflows.finish` raises `ValueError` for `running`.
+- `run_now(graph, id, owner, allowed_from=..., resume_value=None)` claims then runs; `None` if refused. `ServiceError(kind, code, message)` is for the API layer.
 
 ## Testing
 - Tests swap the model with the `fake` fixture from `tests/conftest.py`; they never call a real LLM.
