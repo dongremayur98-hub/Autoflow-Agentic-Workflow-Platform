@@ -22,3 +22,9 @@ Reference for Autoflow, phase 5. Logging first; run events, usage and cost are a
 - Operational trace, separate from `audit_events` (security facts, append-only). One row per event: `ts`, `workflow_id`, `run_attempt`, `kind` (`node`, `llm`, `tool`, `retry`, `approval`), `name`, `status` (`ok`/`error`), `duration_ms`, `detail` (JSON).
 - `runlog.record(kind, name, *, status, duration_ms, workflow_id, run_attempt, **detail)` is the only writer. `workflow_id` and `run_attempt` default to the bound log context. String values in `detail` are redacted and NULs stripped. It never raises: a failed insert logs `run event dropped (<class>)` and the run goes on, so the trace is lossy by design.
 - No foreign key to `workflows` (an event write must not be able to fail a run); `retention.purge_finished` deletes a purged workflow's events. `audit_events` is still kept.
+
+## Trace handler (`tracing.py`)
+- `config_for(workflow_id, fence)` puts a `TraceHandler(workflow_id)` in `config["callbacks"]`; LangGraph runs it for every node, and it is inherited by LLM calls inside a node (checked by `test_callbacks_reach_an_llm_call_inside_a_graph_node`). It is built per run, so its retry bookkeeping is per run. A handler error never fails a run (`raise_error` is off, and `runlog.record` never raises).
+- `node` event: `name` = graph node, `duration_ms`. A pause for approval is `status ok` with `detail.paused = true` (it is a `GraphInterrupt`, not a failure). A failure is `status error` with `detail.error_class` (class only, never the message).
+- `retry` event: written when a node starts again after an error in the same run; `detail.attempt` is the attempt number.
+- `llm` event: `name` = model, `duration_ms`, `detail` with `model` and, when the provider reports `usage_metadata`, `input_tokens`, `output_tokens`, `total_tokens`. Missing usage means the token fields are absent, not zero. The test `FakeLLM` is not a LangChain model, so it produces node events only.
