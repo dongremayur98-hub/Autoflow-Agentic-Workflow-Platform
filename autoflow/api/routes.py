@@ -1,18 +1,33 @@
 import asyncio
+import logging
 from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Query, Response
 from langgraph.graph.state import CompiledStateGraph
+from sqlalchemy import text
 
-from autoflow import service, workflows
+from autoflow import config, mcp_client, runlog, service, usage, workflows
 from autoflow.api.deps import SEES_ALL, CurrentActor, Graph, ensure_visible, require_role
-from autoflow.api.schemas import Decision, NewWorkflow, ReconcileAnswer, StoredStatus, WorkflowOut, WorkflowSummary
+from autoflow.api.schemas import (
+    Decision,
+    NewWorkflow,
+    ReconcileAnswer,
+    StoredStatus,
+    TraceEvent,
+    TraceOut,
+    WorkflowOut,
+    WorkflowSummary,
+)
+from autoflow.db import session
 from autoflow.graph import config_for
 from autoflow.models import Workflow
 
 WAIT_POLL_SECONDS = 0.2
 MAX_KEY_LENGTH = 128
+READY_TIMEOUT_SECONDS = 2
+
+log = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -121,3 +136,58 @@ async def cancel_workflow(workflow_id: str, actor: CurrentActor, graph: Graph) -
     await ensure_visible(actor, workflow_id)
     await service.cancel(workflow_id, actor.name)
     return await current_out(graph, workflow_id)
+
+
+@router.get("/workflows/{workflow_id}/trace")
+async def read_trace(
+    workflow_id: str,
+    actor: CurrentActor,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 500,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> TraceOut:
+    await ensure_visible(actor, workflow_id)
+    rows = await runlog.events(workflow_id, limit, offset)
+    events = [
+        TraceEvent(
+            ts=e.ts, kind=e.kind, name=e.name, status=e.status, duration_ms=e.duration_ms, run_attempt=e.run_attempt, detail=e.detail
+        )
+        for e in rows
+    ]
+    return TraceOut(workflow_id=workflow_id, events=events)
+
+
+@router.get("/workflows/{workflow_id}/usage")
+async def read_usage(workflow_id: str, actor: CurrentActor) -> dict:
+    await ensure_visible(actor, workflow_id)
+    return usage.summarize(await runlog.events(workflow_id, limit=100_000))
+
+
+@router.get("/health")
+async def health() -> dict:
+    return {"status": "ok"}
+
+
+async def check_database() -> None:
+    async with asyncio.timeout(READY_TIMEOUT_SECONDS):
+        async with session() as s:
+            await s.execute(text("SELECT 1"))
+
+
+@router.get("/ready")
+async def ready() -> dict:
+    checks = {}
+    try:
+        await check_database()
+        checks["database"] = "ok"
+    except Exception as e:
+        # Class only: a driver error can carry the connection string.
+        log.warning("readiness: database check failed (%s)", type(e).__name__)
+        checks["database"] = "failed"
+    if config.RUN_EMBEDDED_WORKER:
+        checks["tools"] = "ok" if mcp_client.stack is not None else "failed"
+    else:
+        checks["tools"] = "skipped"
+    failed = [name for name, result in checks.items() if result == "failed"]
+    if failed:
+        raise HTTPException(503, f"Not ready: {', '.join(failed)}")
+    return {"status": "ready", "checks": checks}

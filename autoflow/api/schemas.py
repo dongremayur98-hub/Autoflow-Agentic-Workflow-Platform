@@ -40,3 +40,18 @@ class WorkflowSummary(BaseModel):
     request: str
     status: str
     created_at: datetime
+
+
+class TraceEvent(BaseModel):
+    ts: datetime
+    kind: str
+    name: str
+    status: str
+    duration_ms: int | None
+    run_attempt: int | None
+    detail: dict
+
+
+class TraceOut(BaseModel):
+    workflow_id: str
+    events: list[TraceEvent]

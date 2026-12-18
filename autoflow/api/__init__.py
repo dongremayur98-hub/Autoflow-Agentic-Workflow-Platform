@@ -27,6 +27,7 @@ CODES = {
     405: "method_not_allowed",
     409: "conflict",
     422: "invalid_request",
+    503: "not_ready",
 }
 SERVICE_STATUS = {"not_found": 404, "conflict": 409, "invalid": 422}
 
