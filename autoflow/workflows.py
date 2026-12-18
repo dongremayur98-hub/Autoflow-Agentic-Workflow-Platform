@@ -1,5 +1,10 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import ChannelVersions, Checkpoint, CheckpointMetadata
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
@@ -205,3 +210,24 @@ async def check_fence(s: AsyncSession, fence: Fence | None) -> None:
     ).first()
     if row is None or row.lease_owner != fence.owner or row.run_attempt != fence.attempt:
         raise LeaseLost(f"Lease on {fence.workflow_id} is no longer held by {fence.owner}")
+
+
+async def check_config_fence(config: RunnableConfig) -> None:
+    async with session() as s:
+        await check_fence(s, config.get("configurable", {}).get("fence"))
+
+
+class FencedSaver(AsyncPostgresSaver):
+    # Checked in its own short transaction before the write, so a zombie's window shrinks to milliseconds; not atomic.
+    async def aput(
+        self, config: RunnableConfig, checkpoint: Checkpoint, metadata: CheckpointMetadata, new_versions: ChannelVersions
+    ) -> RunnableConfig:
+        await check_config_fence(config)
+        return await super().aput(config, checkpoint, metadata, new_versions)
+
+    # task_path stays in the signature: LangGraph inspects it to decide whether to pass it.
+    async def aput_writes(
+        self, config: RunnableConfig, writes: Sequence[tuple[str, Any]], task_id: str, task_path: str = ""
+    ) -> None:
+        await check_config_fence(config)
+        await super().aput_writes(config, writes, task_id, task_path)

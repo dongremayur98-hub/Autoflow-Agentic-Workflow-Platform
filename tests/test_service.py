@@ -259,3 +259,55 @@ async def test_finish_refuses_running(database):
     claim = await queued()
     with pytest.raises(ValueError):
         await workflows.finish(claim.fence, workflows.RUNNING)
+
+
+async def checkpoint_count(workflow_id="w1") -> int:
+    async with engine.begin() as conn:
+        return (await conn.execute(text("SELECT count(*) FROM checkpoints WHERE thread_id = :t"), {"t": workflow_id})).scalar_one()
+
+
+async def test_a_taken_over_run_cannot_write_a_checkpoint_over_the_new_owners(fake, app_graph):
+    release = asyncio.Event()
+    calls = []
+
+    class Planner:
+        async def ainvoke(self, prompt):
+            calls.append(1)
+            # Only A's call stalls, past its lease; B's returns at once.
+            if len(calls) == 1:
+                await release.wait()
+            return Plan(steps=fake.steps)
+
+    fake.with_structured_output = lambda schema, **kw: Planner()
+    claim_a = await queued()
+    run_a = asyncio.create_task(service.run_claimed(app_graph, claim_a))
+    while not calls:
+        await asyncio.sleep(0.01)
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE workflows SET lease_expires_at = now() - interval '1 second' WHERE id = 'w1'"))
+    claim_b = await workflows.claim_next("worker-2", 30)
+    assert claim_b is not None
+    assert await service.run_claimed(app_graph, claim_b) == workflows.AWAITING
+    b_pending = (await app_graph.aget_state(config_for("w1"))).interrupts[0].value
+    b_checkpoints = await checkpoint_count()
+
+    release.set()
+    assert await asyncio.wait_for(run_a, 5) is None
+    assert await checkpoint_count() == b_checkpoints
+    snapshot = await app_graph.aget_state(config_for("w1"))
+    assert snapshot.interrupts and snapshot.interrupts[0].value["approval_id"] == b_pending["approval_id"]
+    assert (await row()).status == workflows.AWAITING
+    assert await audit.events("run_failed") == []
+
+
+async def test_resume_restarts_an_awaiting_workflow_whose_checkpoint_has_no_pause(fake, app_graph):
+    await awaiting(app_graph)
+    # A checkpoint with no pause behind an `awaiting approval` row: what a zombie write used to leave.
+    await app_graph.aupdate_state(config_for("w1"), {"plan": fake.steps}, as_node="plan")
+    assert not (await app_graph.aget_state(config_for("w1"))).interrupts
+    await service.resume(app_graph, "w1")
+    found = await row()
+    assert (found.status, found.resume_value) == (workflows.QUEUED, None)
+    assert await worker.run_once(app_graph, "w-a") is True
+    assert (await row()).status == workflows.AWAITING
+    assert (await app_graph.aget_state(config_for("w1"))).interrupts

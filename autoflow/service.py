@@ -180,17 +180,21 @@ async def answer_reconcile(graph: CompiledStateGraph, workflow_id: str, answer: 
     await audit.record("reconcile_decided", workflow_id=workflow_id, actor=actor_name, decision=parsed[0] if parsed else "invalid")
 
 
-async def approval_settled(graph: CompiledStateGraph, workflow_id: str) -> bool:
-    approval_id = (await pending_interrupt(graph, workflow_id))[0].get("approval_id")
+async def approval_settled(pending: dict) -> bool:
+    approval_id = pending.get("approval_id")
     row = await approvals.get(approval_id) if approval_id else None
     return row is not None and row.status != approvals.PENDING
 
 
 async def resume(graph: CompiledStateGraph, workflow_id: str) -> None:
     row = await stored(workflow_id)
+    pending, interrupt_id = await pending_interrupt(graph, workflow_id) if row.status == workflows.AWAITING else ({}, None)
     if row.status == workflows.STOPPED:
         allowed_from, value = (workflows.STOPPED,), None
-    elif row.status == workflows.AWAITING and await approval_settled(graph, workflow_id):
+    elif row.status == workflows.AWAITING and interrupt_id is None:
+        # Nothing paused behind the row (a write from a run that lost its lease): re-running pauses it again.
+        allowed_from, value = (workflows.AWAITING,), None
+    elif row.status == workflows.AWAITING and await approval_settled(pending):
         # The approval node reads its decision from the row; the resume value only wakes it.
         allowed_from, value = (workflows.AWAITING,), "decided"
     else:

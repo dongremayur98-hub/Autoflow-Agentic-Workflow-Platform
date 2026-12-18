@@ -3,6 +3,8 @@ from uuid import uuid4
 
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import empty_checkpoint
 from sqlalchemy import func, select, text
 
 from autoflow import approvals, ledger, workflows
@@ -11,7 +13,7 @@ from autoflow.graph import config_for
 from autoflow.models import Approval, ToolExecution
 from autoflow.nodes import tools_node
 from autoflow.state import WorkflowState
-from autoflow.workflows import Fence, LeaseLost
+from autoflow.workflows import Fence, FencedSaver, LeaseLost
 
 pytestmark = pytest.mark.anyio
 
@@ -137,3 +139,38 @@ async def test_tools_node_with_a_stale_fence_stops_before_running_the_tool(ledge
         await tools_node(state, config_for("w1", old))
     assert ledger_tools.invocations.get("lookup", 0) == 0
     assert await count(ToolExecution) == 0
+
+
+def saver_config(thread_id: str, fence: Fence | None, checkpoint_id: str | None = None) -> RunnableConfig:
+    configurable: dict = {"thread_id": thread_id, "checkpoint_ns": "", "fence": fence}
+    if checkpoint_id is not None:
+        configurable["checkpoint_id"] = checkpoint_id
+    return RunnableConfig(configurable=configurable)
+
+
+async def saved_rows(table: str, thread_id: str) -> int:
+    async with engine.begin() as conn:
+        return (await conn.execute(text(f"SELECT count(*) FROM {table} WHERE thread_id = :t"), {"t": thread_id})).scalar_one()
+
+
+async def test_saver_writes_with_no_fence(database):
+    assert isinstance(database, FencedSaver)
+    thread = uuid4().hex
+    saved = await database.aput(saver_config(thread, None), empty_checkpoint(), {"step": -1}, {})
+    await database.aput_writes(saver_config(thread, None, saved.get("configurable", {})["checkpoint_id"]), [("x", 1)], "task-1")
+    assert (await saved_rows("checkpoints", thread), await saved_rows("checkpoint_writes", thread)) == (1, 1)
+    async with engine.begin() as conn:
+        metadata = (await conn.execute(text("SELECT metadata FROM checkpoints WHERE thread_id = :t"), {"t": thread})).scalar_one()
+    assert "fence" not in metadata
+
+
+async def test_saver_with_a_stale_fence_raises_and_writes_nothing(database):
+    old, new = await fences()
+    thread = uuid4().hex
+    saved = await database.aput(saver_config(thread, new), empty_checkpoint(), {"step": -1}, {})
+    checkpoint_id = saved.get("configurable", {})["checkpoint_id"]
+    with pytest.raises(LeaseLost):
+        await database.aput(saver_config(thread, old, checkpoint_id), empty_checkpoint(), {"step": 0}, {})
+    with pytest.raises(LeaseLost):
+        await database.aput_writes(saver_config(thread, old, checkpoint_id), [("x", 1)], "task-1")
+    assert (await saved_rows("checkpoints", thread), await saved_rows("checkpoint_writes", thread)) == (1, 0)

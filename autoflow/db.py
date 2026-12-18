@@ -74,8 +74,10 @@ async def init_db() -> AsyncPostgresSaver:
     await (await psycopg.AsyncConnection.connect(DATABASE_URL, connect_timeout=5)).close()
     if pool.closed:
         await pool.open(wait=True, timeout=5)
-    # AsyncPostgresSaver binds to the running event loop, so it's created here rather than at import.
-    checkpointer = AsyncPostgresSaver(pool)
+    # Local import: workflows imports this module. The saver binds to the running event loop, so it's created here.
+    from autoflow.workflows import FencedSaver
+
+    checkpointer = FencedSaver(pool)
     await checkpointer.setup()
     await check_schema()
     return checkpointer
