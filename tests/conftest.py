@@ -139,7 +139,7 @@ def app_graph(database):
 
 async def empty_ledger():
     async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE tool_executions, audit_events, approvals"))
+        await conn.execute(text("TRUNCATE tool_executions, audit_events, approvals, run_events"))
 
 
 @pytest.fixture

@@ -107,3 +107,20 @@ class Approval(Base):
     decided_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     decided_at: Mapped[datetime | None] = mapped_column(Timestamp, nullable=True)
     feedback: Mapped[str] = mapped_column(Text, default="", server_default="")
+
+
+class RunEvent(Base):
+    __tablename__ = "run_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    ts: Mapped[datetime] = mapped_column(Timestamp, server_default=func.now())
+    # No foreign key: an event write must never be able to fail a run, and graph tests use bare thread ids.
+    workflow_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    run_attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    kind: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, default="ok", server_default="ok")
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    detail: Mapped[dict] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"))
+
+    __table_args__ = (Index("ix_run_events_workflow_id_id", "workflow_id", "id"),)

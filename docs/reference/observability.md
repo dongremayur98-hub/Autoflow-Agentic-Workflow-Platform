@@ -17,3 +17,8 @@ Reference for Autoflow, phase 5. Logging first; run events, usage and cost are a
 | `autoflow.worker` | `worker iteration failed` (ERROR, with traceback) | none |
 - Extra fields passed with `extra={...}` appear in the JSON line, strings redacted.
 - The API sets `request_id` in its middleware and `actor` in `current_actor` (`set_fields`); the service binds `workflow_id` and `run_attempt` for the whole run.
+
+## Run events (`run_events`)
+- Operational trace, separate from `audit_events` (security facts, append-only). One row per event: `ts`, `workflow_id`, `run_attempt`, `kind` (`node`, `llm`, `tool`, `retry`, `approval`), `name`, `status` (`ok`/`error`), `duration_ms`, `detail` (JSON).
+- `runlog.record(kind, name, *, status, duration_ms, workflow_id, run_attempt, **detail)` is the only writer. `workflow_id` and `run_attempt` default to the bound log context. String values in `detail` are redacted and NULs stripped. It never raises: a failed insert logs `run event dropped (<class>)` and the run goes on, so the trace is lossy by design.
+- No foreign key to `workflows` (an event write must not be able to fail a run); `retention.purge_finished` deletes a purged workflow's events. `audit_events` is still kept.

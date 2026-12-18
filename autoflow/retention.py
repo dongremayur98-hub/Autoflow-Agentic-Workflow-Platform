@@ -5,7 +5,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from sqlalchemy import delete, func, select
 
 from autoflow.db import close_db, init_db, session
-from autoflow.models import Workflow
+from autoflow.models import RunEvent, Workflow
 from autoflow.workflows import TERMINAL
 
 
@@ -18,6 +18,8 @@ async def purge_finished(checkpointer: AsyncPostgresSaver, older_than_days: floa
         await checkpointer.adelete_thread(workflow_id)
     async with session() as s:
         # Cascades to tool_executions and approvals; audit_events has no FK and is kept.
+        # run_events has no FK (an event write must never fail a run), so it is deleted here.
+        await s.execute(delete(RunEvent).where(RunEvent.workflow_id.in_(ids)))
         await s.execute(delete(Workflow).where(Workflow.id.in_(ids), Workflow.status.in_(TERMINAL)))
     return len(ids)
 
