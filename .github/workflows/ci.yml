@@ -21,9 +21,9 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     env:
-      # The test database URL has no user; libpq reads this one.
-      PGUSER: postgres
-      DATABASE_URL: postgresql://localhost:5432/autoflow_test
+      # Servers started by the tests receive only DATABASE_URL, so the user must be in the URL.
+      DATABASE_URL: postgresql://postgres@localhost:5432/autoflow_test
+      TEST_DATABASE_URL: postgresql://postgres@localhost:5432/autoflow_test
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
