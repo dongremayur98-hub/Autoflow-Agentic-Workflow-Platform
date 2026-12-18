@@ -36,6 +36,14 @@ def bind(**fields: str | int | None) -> Generator[None]:
         _context.reset(token)
 
 
+def set_fields(**fields: str | int | None) -> None:
+    # For a request: the context dies with the request's task, so there is nothing to restore.
+    unknown = set(fields) - set(FIELDS)
+    if unknown:
+        raise ValueError(f"unknown log field: {sorted(unknown)[0]}")
+    _context.set({**_context.get(), **{k: v for k, v in fields.items() if v is not None}})
+
+
 def current() -> dict[str, str | int]:
     return dict(_context.get())
 
@@ -56,6 +64,9 @@ def redact(text: str) -> str:
     return PATTERNS[2].sub(lambda m: f"{m.group(1)}={REDACTED}", text)
 
 
+STANDARD = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         line: dict[str, object] = {
@@ -65,6 +76,9 @@ class JsonFormatter(logging.Formatter):
             "message": redact(record.getMessage()),
             **_context.get(),
         }
+        for key, value in record.__dict__.items():
+            if key not in STANDARD:
+                line[key] = redact(value) if isinstance(value, str) else value
         if record.exc_info:
             line["exc"] = redact(self.formatException(record.exc_info))
         return json.dumps(line, default=str)

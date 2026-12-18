@@ -8,3 +8,12 @@ Reference for Autoflow, phase 5. Logging first; run events, usage and cost are a
 - Context: `with bind(workflow_id=..., run_attempt=...)` sets fields through `contextvars` (each asyncio task has its own copy). Allowed fields: `request_id`, `workflow_id`, `run_attempt`, `actor`; any other name raises `ValueError`.
 - Redaction (`redact`, applied to `message` and `exc`): values of environment variables ending `_API_KEY`, `_TOKEN` or `_SECRET` (8+ characters, read at call time), the password in `DATABASE_URL`, `Bearer <token>`, `user:password@` in URLs, and `api_key=`, `password:`, `token=`, `secret=` pairs. Only known secrets and these patterns are removed: free text a tool returned is not scrubbed.
 - Alembic: `migrations/env.py` skips `fileConfig` when the `Config` has `attributes["configure_logger"] = False` (tests do), because `fileConfig` replaces the root handlers.
+
+## Where logs come from
+| Logger | Record | Extra fields |
+|---|---|---|
+| `autoflow.request` | one per HTTP request, after the response | `method`, `path` (the route template, never the query string), `status`, `duration_ms`, `actor` (name, once authenticated); `request_id` from the context |
+| `autoflow.service` | `run started`, `run ended with status X`, `run failed: <class>`, `run lost its lease`, `lease lost: heartbeat ended ...` | `workflow_id` and `run_attempt` from the context |
+| `autoflow.worker` | `worker iteration failed` (ERROR, with traceback) | none |
+- Extra fields passed with `extra={...}` appear in the JSON line, strings redacted.
+- The API sets `request_id` in its middleware and `actor` in `current_actor` (`set_fields`); the service binds `workflow_id` and `run_attempt` for the whole run.

@@ -26,4 +26,4 @@ These are the plan's deliberate deviations; see the roadmap's Phase 4 section.
 - **`resume_value` is cleared at claim:** a worker that dies right after claiming loses a reconcile answer; the human is asked again. Approval decisions live in their row and are never lost.
 - **Existing rows were backfilled `stopped`** by migration `0006` (their real status needs the checkpoint, which SQL can't read); `POST .../resume` or `main.py open` re-derives it.
 - **Pagination is offset-based** (`limit`, `offset`); a row inserted between pages shifts the next page. `?wait=` polls the table every 0.2 s (no LISTEN/NOTIFY) and there is no cap on concurrent waiting requests.
-- **Heartbeat on a DB blip:** one failed heartbeat query cancels a healthy run (it is retried after the lease expires); the worker loop swallows the exception without logging (phase 5 adds logging).
+- **Heartbeat on a DB blip:** one failed heartbeat query cancels a healthy run (it is retried after the lease expires).

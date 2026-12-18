@@ -8,6 +8,7 @@ import sys
 
 import pytest
 
+from autoflow import observability
 from autoflow.observability import JsonFormatter, bind, configure_logging, current, redact
 
 pytestmark = pytest.mark.anyio
@@ -128,3 +129,19 @@ def test_import_installs_nothing():
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=os.environ.copy())
     assert result.returncode == 0, result.stderr
 
+
+
+def test_extra_fields_are_in_the_json_line_and_redacted(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", KEY)
+    line = log_line("req", extra={"status": 200, "path": f"/x/{KEY}"})
+    assert line["status"] == 200
+    assert KEY not in line["path"]
+
+
+def test_set_fields_updates_the_current_context_without_restoring():
+    async def inner():
+        observability.set_fields(actor="alice")
+        return current()
+
+    assert asyncio.run(inner()) == {"actor": "alice"}
+    assert current() == {}

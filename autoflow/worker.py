@@ -1,13 +1,16 @@
 import asyncio
+import logging
 import signal
 from uuid import uuid4
 
 from langgraph.graph.state import CompiledStateGraph
 
-from autoflow import config, service, workflows
+from autoflow import config, observability, service, workflows
 from autoflow.db import close_db, init_db
 from autoflow.graph import build_graph
 from autoflow.mcp_client import close_tools, connect_tools
+
+log = logging.getLogger("autoflow.worker")
 
 
 async def run_once(graph: CompiledStateGraph, owner: str) -> bool:
@@ -33,7 +36,7 @@ async def work_loop(graph: CompiledStateGraph, owner: str, stop: asyncio.Event) 
             ran = await run_once(graph, owner)
         except Exception:
             # A bad run must not kill the loop; the lease expires and the workflow is retried.
-            pass
+            log.exception("worker iteration failed (owner %s)", owner)
         if not ran:
             await sleep_or_stop(stop)
 
@@ -44,6 +47,7 @@ async def run_forever(graph: CompiledStateGraph, owner_prefix: str, stop: asynci
 
 
 async def main() -> None:
+    observability.configure_logging()
     graph = build_graph(await init_db())
     stop = asyncio.Event()
     try:
