@@ -21,3 +21,5 @@ class WorkflowState(BaseModel):
     tool_rounds: int = 0
     outcome: Literal["", "failed", "needs_reconciliation"] = ""
     error: str = ""
+    tainted: bool = False  # untrusted content has entered this workflow; never reset
+    approval_round: int = 0  # part of each approval id, so every approval the workflow asks for gets its own row

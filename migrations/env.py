@@ -4,7 +4,7 @@ from sqlalchemy import create_engine
 
 from alembic import context
 from autoflow.config import DATABASE_URL
-from autoflow.db import Base, include_in_migrations
+from autoflow.models import Base, include_in_migrations
 
 config = context.config
 

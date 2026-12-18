@@ -1,73 +1,54 @@
-from datetime import datetime
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import psycopg
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from langgraph.graph.state import CompiledStateGraph
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
-from sqlalchemy import BigInteger, Boolean, Identity, Integer, Text, func, select, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from autoflow.config import DATABASE_URL
+from autoflow.config import DATABASE_URL, DB_POOL_SIZE
 
 ROOT = Path(__file__).resolve().parent.parent
 
 # hide_parameters keeps tool args and results out of DB error strings, which reach the API's `error` field.
-engine = create_async_engine(DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1), hide_parameters=True)
+engine = create_async_engine(
+    DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1),
+    hide_parameters=True,
+    pool_size=DB_POOL_SIZE,
+    max_overflow=0,
+)
 
 # PostgresSaver requires autocommit and dict rows; prepare_threshold=0 avoids prepared-statement clashes across pooled connections.
 pool: AsyncConnectionPool[AsyncConnection[DictRow]] = AsyncConnectionPool(
     DATABASE_URL,
     open=False,
+    min_size=1,
+    max_size=DB_POOL_SIZE,
     kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
 )
 
 
-class Base(DeclarativeBase):
-    pass
+@asynccontextmanager
+async def session() -> AsyncIterator[AsyncSession]:
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        try:
+            yield s
+            await s.commit()
+        except BaseException:
+            await s.rollback()
+            raise
 
 
 class SchemaOutOfDate(Exception):
     pass
-
-
-# Skip tables that exist in the database but not in our models (LangGraph's checkpoint tables, the notes table).
-def include_in_migrations(obj, name, type_, reflected, compare_to) -> bool:
-    return not (type_ == "table" and reflected and compare_to is None)
-
-
-class Workflow(Base):
-    __tablename__ = "workflows"
-
-    id: Mapped[str] = mapped_column(primary_key=True)
-    request: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-
-
-class ToolExecution(Base):
-    __tablename__ = "tool_executions"
-
-    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
-    workflow_id: Mapped[str] = mapped_column(Text, index=True)
-    idempotency_key: Mapped[str] = mapped_column(Text, unique=True)
-    step_index: Mapped[int] = mapped_column(Integer)
-    tool_name: Mapped[str] = mapped_column(Text)
-    args_hash: Mapped[str] = mapped_column(Text)
-    args: Mapped[dict] = mapped_column(JSONB)
-    write: Mapped[bool] = mapped_column(Boolean)
-    status: Mapped[str] = mapped_column(Text)
-    attempt: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
-    result: Mapped[object | None] = mapped_column(JSONB, nullable=True)
-    error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    started_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
 
 
 def head_revision() -> str:
@@ -84,34 +65,24 @@ async def check_schema() -> None:
             current = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar()
         except ProgrammingError:
             raise fix from None
-    if current != head_revision():
+    if current != await asyncio.to_thread(head_revision):
         raise fix
 
 
-async def init_db(graph: CompiledStateGraph) -> None:
+async def init_db() -> AsyncPostgresSaver:
     # One plain attempt first: a pool would retry in the background and flood the terminal with warnings.
     await (await psycopg.AsyncConnection.connect(DATABASE_URL, connect_timeout=5)).close()
     if pool.closed:
         await pool.open(wait=True, timeout=5)
-    # AsyncPostgresSaver binds to the running event loop, so it's created here rather than at import.
-    checkpointer = AsyncPostgresSaver(pool)
+    # Local import: workflows imports this module. The saver binds to the running event loop, so it's created here.
+    from autoflow.workflows import FencedSaver
+
+    checkpointer = FencedSaver(pool)
     await checkpointer.setup()
-    graph.checkpointer = checkpointer
     await check_schema()
+    return checkpointer
 
 
 async def close_db() -> None:
     await pool.close()
     await engine.dispose()
-
-
-async def add_workflow(workflow_id: str, request: str) -> None:
-    async with AsyncSession(engine) as session:
-        session.add(Workflow(id=workflow_id, request=request))
-        await session.commit()
-
-
-async def list_workflows(limit: int = 20) -> list[Workflow]:
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        result = await session.scalars(select(Workflow).order_by(Workflow.created_at.desc()).limit(limit))
-        return list(result)

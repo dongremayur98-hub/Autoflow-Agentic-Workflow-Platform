@@ -3,11 +3,26 @@
     "transport": "stdio",
     "command": "uv",
     "args": ["run", "python", "mcp_servers/notes_server.py"],
-    "env": {"DATABASE_URL": "${DATABASE_URL}"}
+    "env": {"DATABASE_URL": "${DATABASE_URL}"},
+    "policy": {"tools": {
+      "search_notes": {"class": "read", "sha256": "d95f745b847c33c9c499fab4deea2c440867d166eb75324f6f5ac15f4df576de"},
+      "read_note": {"class": "read", "sha256": "0f3ab2abe1f1f2c5e1b4b90d4d5f21e497c131b36db3db27e7cb95d6205bf89a"},
+      "save_note": {"class": "write", "sha256": "bd99658a8da94ed243a723021ad983da50a23cb75fbdc8a12c8e83c508ae8972"},
+      "delete_note": {"class": "destructive", "sha256": "7452fc857d04f0a14417057417061724f72deddaac528e1cd631584c9c7f2155"}
+    }}
   },
   "fetch": {
     "transport": "stdio",
     "command": "uvx",
-    "args": ["mcp-server-fetch"]
+    "args": ["mcp-server-fetch==2026.12.11"],
+    "policy": {"tools": {
+      "fetch": {
+        "class": "read",
+        "untrusted": true,
+        "sha256": "da7f0d44d2c0de3a73625304c5563275241443df52f9a847257061199fe7da36",
+        "egress": true,
+        "args": {"url": {"schemes": ["https"], "block_private": true}}
+      }
+    }}
   }
 }

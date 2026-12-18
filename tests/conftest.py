@@ -1,4 +1,6 @@
 import asyncio
+import functools
+import inspect
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +20,7 @@ import autoflow.mcp_client  # noqa: E402
 import autoflow.nodes  # noqa: E402
 from autoflow import ledger  # noqa: E402
 from autoflow.db import close_db, engine, init_db  # noqa: E402
-from autoflow.graph import graph  # noqa: E402
+from autoflow.graph import build_graph  # noqa: E402
 from autoflow.state import Plan  # noqa: E402
 
 
@@ -99,17 +101,57 @@ def anyio_backend():
 
 
 # A psycopg pool can't be reopened once closed, so this is the only place that closes it.
+def with_workflow_row(function):
+    # Tests drive graphs under bare thread ids; the foreign key needs a workflows row before the first ledger or approval row.
+    @functools.wraps(function)
+    async def wrapper(*args, **kwargs):
+        workflow_id = inspect.signature(function).bind(*args, **kwargs).arguments["workflow_id"]
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("INSERT INTO workflows (id, request, status) VALUES (:id, 'test', 'stopped') ON CONFLICT DO NOTHING"),
+                {"id": workflow_id},
+            )
+        return await function(*args, **kwargs)
+
+    return wrapper
+
+
 @pytest.fixture(scope="session")
 async def database(anyio_backend):
     await asyncio.to_thread(command.upgrade, Config(ROOT / "alembic.ini"), "head")
-    await init_db(graph)
-    yield
+    from autoflow import approvals
+
+    ledger_begin, approvals_request = ledger.begin, approvals.request
+    ledger.begin, approvals.request = with_workflow_row(ledger_begin), with_workflow_row(approvals_request)
+    yield await init_db()
+    ledger.begin, approvals.request = ledger_begin, approvals_request
     await close_db()
+
+
+@pytest.fixture(scope="session")
+def app_graph(database):
+    import tests.helpers
+
+    built = build_graph(database)
+    tests.helpers.app_graph = built
+    return built
 
 
 async def empty_ledger():
     async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE tool_executions"))
+        await conn.execute(text("TRUNCATE tool_executions, audit_events, approvals"))
+
+
+@pytest.fixture
+async def actor_keys(database) -> dict[str, str]:
+    from autoflow import auth
+
+    async with engine.begin() as conn:
+        await conn.execute(text("TRUNCATE actors, workflows CASCADE"))
+    keys = {}
+    for label, role in [("requester", "requester"), ("other_requester", "requester"), ("approver", "approver"), ("admin", "admin")]:
+        _, keys[label] = await auth.create_actor(label, role)
+    return keys
 
 
 # Async and on `database`: tools_node records every call in the tool_executions table.
@@ -239,10 +281,23 @@ def finish_fails_once(monkeypatch):
     real_finish = ledger.finish
     state = {"failed": False}
 
-    async def finish(key, status, result=None, error=None):
+    async def finish(key, status, result=None, error=None, fence=None):
         if status == ledger.SUCCEEDED and not state["failed"]:
             state["failed"] = True
             raise RuntimeError("database down")
-        await real_finish(key, status, result=result, error=error)
+        await real_finish(key, status, result=result, error=error, fence=fence)
 
     monkeypatch.setattr(ledger, "finish", finish)
+
+
+@pytest.fixture
+async def worker(monkeypatch, app_graph):
+    import autoflow.config
+    from autoflow import worker as worker_module
+
+    monkeypatch.setattr(autoflow.config, "WORKER_POLL_SECONDS", 0.05)
+    stop = asyncio.Event()
+    task = asyncio.create_task(worker_module.run_forever(app_graph, "test-worker", stop))
+    yield
+    stop.set()
+    await task

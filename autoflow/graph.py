@@ -1,4 +1,5 @@
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, RetryPolicy, StateSnapshot
@@ -17,6 +18,7 @@ from autoflow.nodes import (
     tools_node,
 )
 from autoflow.state import WorkflowState
+from autoflow.workflows import Fence
 
 llm_retry = RetryPolicy(max_attempts=3, initial_interval=1.0, retry_on=is_transient)
 
@@ -34,15 +36,16 @@ builder.add_conditional_edges("plan", route_after_plan, ["approve_plan", END])
 builder.add_conditional_edges("approve_plan", route_after_plan_approval, ["plan", "execute", END])
 builder.add_conditional_edges("execute", route_after_execute, ["approve_tools", "tools", "execute", END])
 builder.add_edge("approve_tools", "tools")
-builder.add_conditional_edges("tools", route_after_tools, ["execute", "reconcile"])
+builder.add_conditional_edges("tools", route_after_tools, ["execute", "reconcile", END])
 builder.add_edge("reconcile", "tools")
 
-graph = builder.compile()
+def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
+    return builder.compile(checkpointer=checkpointer)
 
 
-def config_for(workflow_id: str) -> RunnableConfig:
+def config_for(workflow_id: str, fence: Fence | None = None) -> RunnableConfig:
     # Tool loops add two graph steps per round; the default limit of 25 would cut long runs short.
-    return {"configurable": {"thread_id": workflow_id}, "recursion_limit": 100}
+    return {"configurable": {"thread_id": workflow_id, "fence": fence}, "recursion_limit": 100}
 
 
 async def run_graph(graph: CompiledStateGraph, payload: WorkflowState | Command | None, config: RunnableConfig) -> dict:
