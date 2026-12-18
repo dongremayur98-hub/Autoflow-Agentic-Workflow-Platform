@@ -18,6 +18,7 @@ from autoflow.nodes import (
     tools_node,
 )
 from autoflow.state import WorkflowState
+from autoflow.workflows import Fence
 
 llm_retry = RetryPolicy(max_attempts=3, initial_interval=1.0, retry_on=is_transient)
 
@@ -42,9 +43,9 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStat
     return builder.compile(checkpointer=checkpointer)
 
 
-def config_for(workflow_id: str) -> RunnableConfig:
+def config_for(workflow_id: str, fence: Fence | None = None) -> RunnableConfig:
     # Tool loops add two graph steps per round; the default limit of 25 would cut long runs short.
-    return {"configurable": {"thread_id": workflow_id}, "recursion_limit": 100}
+    return {"configurable": {"thread_id": workflow_id, "fence": fence}, "recursion_limit": 100}
 
 
 async def run_graph(graph: CompiledStateGraph, payload: WorkflowState | Command | None, config: RunnableConfig) -> dict:

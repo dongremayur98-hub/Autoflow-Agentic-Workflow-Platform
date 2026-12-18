@@ -1055,13 +1055,13 @@ async def test_taint_stored_before_reconciliation_keeps_the_batch_approval(fake,
     # Routing asked with tainted=False; tools stores the batch's taint when it pauses for reconciliation.
     real_finish, successes = ledger.finish, []
 
-    async def finish(key, status, result=None, error=None):
+    async def finish(key, status, result=None, error=None, fence=None):
         # The save is the third call to succeed: it ran, but its row stays `started`.
         if status == ledger.SUCCEEDED and len(successes) < 3:
             successes.append(key)
             if len(successes) == 3:
                 raise RuntimeError("database down")
-        await real_finish(key, status, result=result, error=error)
+        await real_finish(key, status, result=result, error=error, fence=fence)
 
     monkeypatch.setattr(ledger, "finish", finish)
     fake.steps = ["send"]

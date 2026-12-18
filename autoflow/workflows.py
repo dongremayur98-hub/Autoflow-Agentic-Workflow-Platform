@@ -4,9 +4,9 @@ from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
 
-from autoflow import ledger
 from autoflow.db import session
 from autoflow.models import Workflow
+from autoflow.nul import strip_nul
 
 QUEUED = "queued"
 RUNNING = "running"
@@ -74,7 +74,7 @@ async def transition(workflow_id: str, allowed_from: tuple[str, ...], **values) 
 
 
 async def enqueue(workflow_id: str, allowed_from: tuple[str, ...], resume_value: str | None = None) -> bool:
-    value = ledger.strip_nul(resume_value) if resume_value is not None else None
+    value = strip_nul(resume_value) if resume_value is not None else None
     return await transition(workflow_id, allowed_from, status=QUEUED, resume_value=value)
 
 
@@ -155,7 +155,7 @@ async def claim(
         .with_for_update(skip_locked=True)
         .cte("picked")
     )
-    value = ledger.strip_nul(resume_value) if resume_value is not None else None
+    value = strip_nul(resume_value) if resume_value is not None else None
     return await take(picked, owner, ttl_s, value)
 
 

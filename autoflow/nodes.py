@@ -13,6 +13,7 @@ from autoflow.execution import execute_call, stored_message
 from autoflow.policy import check_call
 from autoflow.prompts import EXECUTOR_PROMPT, FINISH_PROMPT, MALFORMED_PROMPT, PLANNER_PROMPT, REVISION_PROMPT
 from autoflow.state import Plan, WorkflowState
+from autoflow.workflows import Fence
 from autoflow.tools import find_tool, is_egress, is_read_only, is_safe_to_repeat, is_untrusted
 
 MAX_TOOL_ROUNDS = 6
@@ -29,6 +30,10 @@ def last_ai_message(state: WorkflowState) -> AIMessage | None:
 
 def thread_id(config: RunnableConfig) -> str:
     return config.get("configurable", {})["thread_id"]
+
+
+def fence_of(config: RunnableConfig) -> Fence | None:
+    return config.get("configurable", {}).get("fence")
 
 
 def unanswered_calls(state: WorkflowState, message: AIMessage) -> list[tuple[int, ToolCall]]:
@@ -136,7 +141,7 @@ async def plan_node(state: WorkflowState) -> dict:
 async def approve_plan_node(state: WorkflowState, config: RunnableConfig) -> dict:
     # The node re-runs from the top on resume; request() is idempotent for a round, so it may come before interrupt().
     payload = {"request": state.request, "plan": state.plan}
-    row = await approvals.request(thread_id(config), approvals.PLAN, state.approval_round, payload)
+    row = await approvals.request(thread_id(config), approvals.PLAN, state.approval_round, payload, fence=fence_of(config))
     row = await wait_for_decision(row, {"kind": "plan", "request": state.request, "plan": state.plan})
     done = {"approval_round": state.approval_round + 1}
     if row.status == approvals.APPROVED:
@@ -198,7 +203,7 @@ async def approve_tools_node(state: WorkflowState, config: RunnableConfig) -> di
     if message is None or not asking:
         return {}
     payload = batch_payload(message, asking)
-    row = await approvals.request(thread_id(config), approvals.TOOL_BATCH, state.approval_round, payload)
+    row = await approvals.request(thread_id(config), approvals.TOOL_BATCH, state.approval_round, payload, fence=fence_of(config))
     calls = [{"name": c["name"], "args": c["args"], "why": why} for c, why in asking]
     row = await wait_for_decision(row, {"kind": "tool", "tool_calls": calls})
     done = {"approval_round": state.approval_round + 1}
@@ -233,6 +238,7 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
     if not message.id:
         raise ValueError("The AI message has no message id, so its tool calls can't be keyed in the ledger.")
     workflow_id = thread_id(config)
+    fence = fence_of(config)
     pending = unanswered_calls(state, message)
     asked = [c for c, _ in approval_reasons(message, state.tainted)]
     # Defence in depth: a gated call runs only if an approvals row approved exactly this batch.
@@ -259,7 +265,7 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
             continue
         key = ledger.idempotency_key(workflow_id, message.id, index)
         row, created = await ledger.begin(
-            key, workflow_id, len(state.results), call["name"], call["args"], write=not is_read_only(tool)
+            key, workflow_id, len(state.results), call["name"], call["args"], write=not is_read_only(tool), fence=fence
         )
         safe = is_safe_to_repeat(tool)
         action = ledger.next_action(row, created, safe)
@@ -269,11 +275,12 @@ async def tools_node(state: WorkflowState, config: RunnableConfig) -> dict:
             continue
         if action == "reconcile":
             error = row.error or "The run stopped before the result was recorded."
-            await ledger.finish(key, ledger.OUTCOME_UNKNOWN, error=error)
+            await ledger.finish(key, ledger.OUTCOME_UNKNOWN, error=error, fence=fence)
         else:
             if not created:
-                await ledger.restart(key)
-            result = await execute_call(tool, call, key, safe)
+                if await ledger.restart(key, row.status, fence=fence) is None:
+                    raise RuntimeError("ledger row changed concurrently")
+            result = await execute_call(tool, call, key, safe, fence)
             if result.status != ledger.OUTCOME_UNKNOWN:
                 done.append(result.message)
                 tainted = tainted or is_untrusted(tool)
@@ -303,7 +310,7 @@ async def reconcile_node(state: WorkflowState, config: RunnableConfig) -> dict:
         parsed = reconcile_answer(str(interrupt({"kind": "reconcile", "calls": calls})))
     decision, text = parsed
     for row in rows:
-        await ledger.resolve(row.idempotency_key, decision, text)
+        await ledger.resolve(row.idempotency_key, decision, text, fence=fence_of(config))
     return {"outcome": "", "error": ""}
 
 

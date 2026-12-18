@@ -105,7 +105,8 @@ async def test_resolve_changes_only_an_unknown_outcome():
 async def test_restart_increments_attempt():
     await make()
     await ledger.finish("k1", ledger.FAILED_TRANSIENT, error="timeout")
-    await ledger.restart("k1")
+    restarted = await ledger.restart("k1", ledger.FAILED_TRANSIENT)
+    assert restarted is not None
     row = await reread("k1")
     assert row is not None
     assert (row.status, row.attempt, row.finished_at) == (ledger.STARTED, 2, None)

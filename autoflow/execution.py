@@ -14,6 +14,7 @@ from autoflow.config import TOOL_TIMEOUT_SECONDS
 from autoflow.models import ToolExecution
 from autoflow.policy import shape_output
 from autoflow.tools import policy_of
+from autoflow.workflows import Fence
 
 TOOL_MAX_ATTEMPTS = 3
 BACKOFF_BASE = 0.5
@@ -73,7 +74,7 @@ async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str,
     raise ValueError("TOOL_MAX_ATTEMPTS must be at least 1")
 
 
-async def execute_call(tool: BaseTool, call: ToolCall, key: str, safe: bool) -> CallResult:
+async def execute_call(tool: BaseTool, call: ToolCall, key: str, safe: bool, fence: Fence | None = None) -> CallResult:
     if tool.name in mcp_client.idempotent:
         call = {**call, "args": {**call["args"], "idempotency_key": key}}
     status, message = await run_attempts(tool, call, safe)
@@ -81,12 +82,12 @@ async def execute_call(tool: BaseTool, call: ToolCall, key: str, safe: bool) -> 
     # Outside the try/except above: a ledger failure after a successful call must propagate, not become a tool error.
     if status == ledger.SUCCEEDED:
         message = message.model_copy(update={"content": shape_output(tool.name, message.content, policy)})
-        await ledger.finish(key, status, result=message.content)
+        await ledger.finish(key, status, result=message.content, fence=fence)
     else:
         # Error text can carry server-supplied content (fetch puts a whole robots.txt in it), so it is shaped too.
         error = str(shape_output(tool.name, text_of(message.content).removeprefix("Tool failed: "), policy))
         message = error_message(call, error)
-        await ledger.finish(key, status, error=error)
+        await ledger.finish(key, status, error=error, fence=fence)
     return CallResult(status, message)
 
 

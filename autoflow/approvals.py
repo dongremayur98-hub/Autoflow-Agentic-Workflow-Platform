@@ -5,10 +5,12 @@ from datetime import timedelta
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from autoflow import workflows
 from autoflow.config import APPROVAL_TTL_SECONDS
 from autoflow.db import session
-from autoflow.ledger import strip_nul
 from autoflow.models import Approval
+from autoflow.nul import strip_nul
+from autoflow.workflows import Fence
 
 PLAN = "plan"
 TOOL_BATCH = "tool_batch"
@@ -41,7 +43,7 @@ def approval_id(workflow_id: str, kind: str, round: int) -> str:
     return hashlib.sha256(f"{workflow_id}:{kind}:{round}".encode()).hexdigest()[:32]
 
 
-async def request(workflow_id: str, kind: str, round: int, payload: dict) -> Approval:
+async def request(workflow_id: str, kind: str, round: int, payload: dict, fence: Fence | None = None) -> Approval:
     approval = approval_id(workflow_id, kind, round)
     # Hashed before stripping NULs, so an edit that only inserts a NUL is still a different payload.
     payload_hash = hash_payload(payload)
@@ -59,6 +61,7 @@ async def request(workflow_id: str, kind: str, round: int, payload: dict) -> App
         .on_conflict_do_nothing(index_elements=["id"])
     )
     async with session() as s:
+        await workflows.check_fence(s, fence)
         await s.execute(insert_row)
     async with session() as s:
         row = await s.get(Approval, approval)

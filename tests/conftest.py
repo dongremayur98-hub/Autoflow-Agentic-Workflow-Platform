@@ -259,10 +259,10 @@ def finish_fails_once(monkeypatch):
     real_finish = ledger.finish
     state = {"failed": False}
 
-    async def finish(key, status, result=None, error=None):
+    async def finish(key, status, result=None, error=None, fence=None):
         if status == ledger.SUCCEEDED and not state["failed"]:
             state["failed"] = True
             raise RuntimeError("database down")
-        await real_finish(key, status, result=result, error=error)
+        await real_finish(key, status, result=result, error=error, fence=fence)
 
     monkeypatch.setattr(ledger, "finish", finish)
