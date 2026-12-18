@@ -266,3 +266,16 @@ def finish_fails_once(monkeypatch):
         await real_finish(key, status, result=result, error=error, fence=fence)
 
     monkeypatch.setattr(ledger, "finish", finish)
+
+
+@pytest.fixture
+async def worker(monkeypatch, app_graph):
+    import autoflow.config
+    from autoflow import worker as worker_module
+
+    monkeypatch.setattr(autoflow.config, "WORKER_POLL_SECONDS", 0.05)
+    stop = asyncio.Event()
+    task = asyncio.create_task(worker_module.run_forever(app_graph, "test-worker", stop))
+    yield
+    stop.set()
+    await task

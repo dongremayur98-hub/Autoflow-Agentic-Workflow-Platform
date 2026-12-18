@@ -20,7 +20,7 @@ An AI platform that takes a business request, plans it, gets human approval, and
 
 ## Layout (target)
 ```
-autoflow/  __init__.py config.py service.py nul.py workflows.py models.py approvals.py auth.py policy.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
+autoflow/  __init__.py config.py worker.py service.py nul.py workflows.py models.py approvals.py auth.py policy.py state.py prompts.py nodes.py graph.py tools.py mcp_client.py db.py ledger.py audit.py execution.py api.py
 mcp_servers/notes_server.py   # our MCP server (standalone: never imports autoflow)
 mcp_servers.json              # which MCP servers to start; adding one needs no code change
 main.py    # CLI entry point
@@ -153,6 +153,12 @@ Built so far: everything in the layout above, including upgrade phase 3 (securit
 - Payload: no checkpoint yet -> `WorkflowState(request=...)`; else `Command(resume=claim.resume_value)` if set; else `None`.
 - Errors: an `Exception` from the graph is caught; stored `error_code` is `audit.safe_label(type(e).__name__)` and a `run_failed` audit event holds only that class name, never the message. `BaseException` propagates and the lease expires. A derived status of `not found` (nothing checkpointed) becomes `stopped` with the error code, or `failed`/`NoState` with no error. `workflows.finish` raises `ValueError` for `running`.
 - `run_now(graph, id, owner, allowed_from=..., resume_value=None)` claims then runs; `None` if refused. `ServiceError(kind, code, message)` is for the API layer.
+
+## Worker (phase 4, task 8)
+- `autoflow/worker.py`: `run_once(graph, owner)` = `workflows.claim_next` + `service.run_claimed`, True when it ran something. `run_forever(graph, owner_prefix, stop)` starts `config.WORKER_CONCURRENCY` loops named `<prefix>-<n>`; an idle loop waits `config.WORKER_POLL_SECONDS` on the `stop` event (so stop is prompt); an `Exception` in one iteration is swallowed and the loop goes on (the lease expires and the workflow is retried), `CancelledError` propagates. `claim_next` is also the recovery sweep: an expired `running` lease is runnable, so a dead worker's workflow is taken over (`run_attempt` 2, fenced).
+- Run workers on their own: `uv run python -m autoflow.worker` (init_db, connect_tools, runs until SIGINT/SIGTERM, then close_tools, close_db). `.env`: `WORKER_POLL_SECONDS` (1), `WORKER_CONCURRENCY` (2), `RUN_EMBEDDED_WORKER` (1: the API process also runs workers; read at call time through `config`).
+- `resume_value` is cleared when the claim is made, so a worker that dies after claiming loses a reconcile answer and the human is simply asked again. Approvals are unaffected: the decision lives in the approvals row.
+- Test fixture `worker` (conftest) runs `run_forever` with `WORKER_POLL_SECONDS=0.05` for the test and stops it after.
 
 ## Testing
 - Tests swap the model with the `fake` fixture from `tests/conftest.py`; they never call a real LLM.
