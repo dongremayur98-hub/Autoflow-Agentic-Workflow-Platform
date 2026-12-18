@@ -1,7 +1,6 @@
 import asyncio
 
 import pytest
-from langchain_core.messages import AIMessage
 from sqlalchemy import text
 
 import autoflow.config

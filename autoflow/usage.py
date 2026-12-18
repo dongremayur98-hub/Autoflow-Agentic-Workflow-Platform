@@ -11,7 +11,10 @@ def model_prices() -> dict[str, dict[str, float]]:
     raw = os.environ.get("MODEL_PRICES", "{}")
     try:
         prices = json.loads(raw)
-        return {m: {"input_per_mtok": float(p["input_per_mtok"]), "output_per_mtok": float(p["output_per_mtok"])} for m, p in prices.items()}
+        return {
+            m: {"input_per_mtok": float(p["input_per_mtok"]), "output_per_mtok": float(p["output_per_mtok"])}
+            for m, p in prices.items()
+        }
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise ValueError("MODEL_PRICES must be JSON like {\"model\": {\"input_per_mtok\": 0.1, \"output_per_mtok\": 0.5}}") from e
 

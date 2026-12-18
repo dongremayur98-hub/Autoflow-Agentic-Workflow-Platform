@@ -52,7 +52,9 @@ def text_of(content: str | list) -> str:
 
 def error_message(call: ToolCall, text: str) -> ToolMessage:
     # Exception text can carry a URL with a password or a key; it goes to the model, the checkpoint and the ledger.
-    return ToolMessage(content=f"Tool failed: {observability.redact(text)}", tool_call_id=call["id"] or "", name=call["name"], status="error")
+    return ToolMessage(
+        content=f"Tool failed: {observability.redact(text)}", tool_call_id=call["id"] or "", name=call["name"], status="error"
+    )
 
 
 async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str, ToolMessage, dict | None]:
@@ -90,7 +92,8 @@ async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str,
                 "tool", tool.name, status="error", duration_ms=millis(started), attempt=attempt + 1, safe=safe, classification="permanent"
             )
             return ledger.FAILED_PERMANENT, error_message(call, text_of(reply.content)), None
-        # Recorded by the caller after the ledger row is final: a slow insert here would widen the window in which a crash leaves a done write "started".
+        # Recorded by the caller after the ledger row is final: a slow insert here would widen
+        # the window in which a crash leaves a done write "started".
         return ledger.SUCCEEDED, reply, {"duration_ms": millis(started), "attempt": attempt + 1, "safe": safe}
     raise ValueError("TOOL_MAX_ATTEMPTS must be at least 1")
 

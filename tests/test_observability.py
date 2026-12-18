@@ -125,7 +125,10 @@ def test_configure_logging_is_idempotent():
 
 
 def test_import_installs_nothing():
-    code = "import logging; before = list(logging.getLogger().handlers); import autoflow.observability; assert logging.getLogger().handlers == before"
+    code = (
+        "import logging; before = list(logging.getLogger().handlers); "
+        "import autoflow.observability; assert logging.getLogger().handlers == before"
+    )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=os.environ.copy())
     assert result.returncode == 0, result.stderr
 

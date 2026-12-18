@@ -70,7 +70,9 @@ def test_create_tables_upgrades_an_existing_notes_table():
         found = conn.execute(text(
             "SELECT count(*) FROM information_schema.columns WHERE table_name = 'notes' AND column_name = 'idempotency_key'"
         )).scalar_one()
-        index = conn.execute(text("SELECT count(*) FROM pg_indexes WHERE tablename = 'notes' AND indexname = 'notes_idempotency_key_idx'")).scalar_one()
+        index = conn.execute(
+            text("SELECT count(*) FROM pg_indexes WHERE tablename = 'notes' AND indexname = 'notes_idempotency_key_idx'")
+        ).scalar_one()
     assert found == 1
     assert index == 1
     assert save_note("t", "b", idempotency_key="k")["id"] == save_note("t", "b", idempotency_key="k")["id"]
