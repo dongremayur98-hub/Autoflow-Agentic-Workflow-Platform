@@ -1,4 +1,7 @@
-from sqlalchemy import func, select, update
+from dataclasses import dataclass
+
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
 
 from autoflow import ledger
@@ -77,3 +80,122 @@ async def enqueue(workflow_id: str, allowed_from: tuple[str, ...], resume_value:
 
 async def cancel(workflow_id: str) -> bool:
     return await transition(workflow_id, (QUEUED, AWAITING, RECONCILE, STOPPED), status=CANCELLED)
+
+
+@dataclass(frozen=True)
+class Fence:
+    workflow_id: str
+    owner: str
+    attempt: int
+
+
+@dataclass(frozen=True)
+class Claim:
+    workflow: Workflow
+    fence: Fence
+    resume_value: str | None
+
+
+class LeaseLost(Exception):
+    pass
+
+
+def lease_end(ttl_s: float):
+    # Database clock, so workers with skewed clocks agree on expiry.
+    return func.now() + func.make_interval(0, 0, 0, 0, 0, 0, ttl_s)
+
+
+async def take(picked, owner: str, ttl_s: float, resume_override: str | None = None) -> Claim | None:
+    # The CTE row keeps the old resume_value, because RETURNING on the UPDATE shows the cleared one.
+    stmt = (
+        update(Workflow)
+        .where(Workflow.id == picked.c.id)
+        .values(
+            status=RUNNING,
+            lease_owner=owner,
+            lease_expires_at=lease_end(ttl_s),
+            run_attempt=Workflow.run_attempt + 1,
+            resume_value=None,
+            updated_at=func.now(),
+        )
+        .returning(Workflow, picked.c.resume_value.label("old_resume_value"))
+    )
+    async with session() as s:
+        row = (await s.execute(stmt)).first()
+    if row is None:
+        return None
+    workflow = row[0]
+    resume = resume_override if resume_override is not None else row.old_resume_value
+    return Claim(workflow, Fence(workflow.id, owner, workflow.run_attempt), resume)
+
+
+def runnable(allowed_from: tuple[str, ...]):
+    expired = and_(Workflow.status == RUNNING, Workflow.lease_expires_at < func.now())
+    return or_(Workflow.status.in_(allowed_from), expired)
+
+
+async def claim_next(owner: str, ttl_s: float) -> Claim | None:
+    picked = (
+        select(Workflow.id, Workflow.resume_value)
+        .where(runnable((QUEUED,)))
+        .order_by(Workflow.updated_at)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+        .cte("picked")
+    )
+    return await take(picked, owner, ttl_s)
+
+
+async def claim(
+    workflow_id: str, owner: str, ttl_s: float, allowed_from: tuple[str, ...], resume_value: str | None = None
+) -> Claim | None:
+    picked = (
+        select(Workflow.id, Workflow.resume_value)
+        .where(Workflow.id == workflow_id, runnable(allowed_from))
+        .with_for_update(skip_locked=True)
+        .cte("picked")
+    )
+    value = ledger.strip_nul(resume_value) if resume_value is not None else None
+    return await take(picked, owner, ttl_s, value)
+
+
+async def heartbeat(fence: Fence, ttl_s: float) -> bool:
+    stmt = (
+        update(Workflow)
+        .where(Workflow.id == fence.workflow_id, Workflow.lease_owner == fence.owner, Workflow.run_attempt == fence.attempt)
+        .values(lease_expires_at=lease_end(ttl_s))
+        .returning(Workflow.id)
+    )
+    async with session() as s:
+        return (await s.execute(stmt)).first() is not None
+
+
+async def finish(fence: Fence, status: str, error_code: str | None = None) -> bool:
+    stmt = (
+        update(Workflow)
+        .where(Workflow.id == fence.workflow_id, Workflow.lease_owner == fence.owner, Workflow.run_attempt == fence.attempt)
+        .values(
+            status=status,
+            error_code=error_code,
+            lease_owner=None,
+            lease_expires_at=None,
+            resume_value=None,
+            updated_at=func.now(),
+        )
+        .returning(Workflow.id)
+    )
+    async with session() as s:
+        return (await s.execute(stmt)).first() is not None
+
+
+async def check_fence(s: AsyncSession, fence: Fence | None) -> None:
+    if fence is None:
+        return
+    # FOR SHARE blocks a takeover until the caller's transaction ends; expiry is not checked, only the attempt.
+    row = (
+        await s.execute(
+            select(Workflow.lease_owner, Workflow.run_attempt).where(Workflow.id == fence.workflow_id).with_for_update(read=True)
+        )
+    ).first()
+    if row is None or row.lease_owner != fence.owner or row.run_attempt != fence.attempt:
+        raise LeaseLost(f"Lease on {fence.workflow_id} is no longer held by {fence.owner}")
