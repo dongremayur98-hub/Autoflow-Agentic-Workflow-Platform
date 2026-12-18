@@ -1,0 +1,12 @@
+.env
+.git
+.github
+.venv
+__pycache__
+.pytest_cache
+.coverage
+.claude
+.superpowers
+tests
+docs
+docs/superpowers

@@ -49,7 +49,14 @@ async def test_purge_removes_old_finished_workflows_and_everything_under_them(da
     await add_workflow("ret-old", "completed", 40)
     await give_children(database, "ret-old")
     assert await purge_finished(database, 30) >= 1
-    for table, column in [("workflows", "id"), ("tool_executions", "workflow_id"), ("approvals", "workflow_id"), ("run_events", "workflow_id"), ("checkpoints", "thread_id")]:
+    tables = [
+        ("workflows", "id"),
+        ("tool_executions", "workflow_id"),
+        ("approvals", "workflow_id"),
+        ("run_events", "workflow_id"),
+        ("checkpoints", "thread_id"),
+    ]
+    for table, column in tables:
         assert await count(table, column, "ret-old") == 0, table
     assert await count("audit_events", "workflow_id", "ret-old") == 1
 

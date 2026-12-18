@@ -90,7 +90,7 @@ class FakeBound:
 @pytest.fixture
 def fake(monkeypatch):
     llm = FakeLLM(["research the market", "write the memo"])
-    monkeypatch.setattr(autoflow.nodes, "llm", llm)
+    monkeypatch.setattr(autoflow.nodes, "get_llm", lambda: llm)
     return llm
 
 

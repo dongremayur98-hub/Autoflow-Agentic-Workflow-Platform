@@ -24,6 +24,7 @@ dev = [
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
+    "ruff>=0.17.8",
 ]
 
 [tool.pytest.ini_options]
@@ -32,3 +33,14 @@ pythonpath = ["."]
 [tool.pyright]
 venvPath = "."
 venv = ".venv"
+
+[tool.ruff]
+line-length = 140
+extend-exclude = ["migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest fixtures imported from another test module are used as parameters, which F811 reads as a redefinition
+"tests/*" = ["F811"]

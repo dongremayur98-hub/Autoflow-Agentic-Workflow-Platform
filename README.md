@@ -8,7 +8,7 @@ Autoflow is built on LangGraph, LangChain, the Model Context Protocol (MCP), Fas
 - what happens when a tool times out halfway through a write
 - how a crashed workflow resumes without doing anything twice
 
-> **Status:** a development project, not deployed. The core workflow, persistence, API, MCP tools, recovery and execution reliability are built and tested (206 tests). Authentication, a background worker and observability come next; see the [roadmap](#roadmap).
+> **Status:** production-minded, not a hosted product. Every reliability claim below is backed by a named test (see [verified failure scenarios](#verified-failure-scenarios)). What is not covered is in [known limits](#known-limits).
 
 ## Why
 
@@ -19,6 +19,17 @@ An LLM that can call tools can also take actions nobody intended. Three problems
 - **Long workflows get interrupted.** Processes crash, people take hours to approve, and the same approval gets clicked twice.
 
 Autoflow's rule is that **the LLM proposes and deterministic code decides**. Plain code, not the model, decides whether a call needs approval, whether it has already run, whether it may be retried and when the workflow stops.
+
+## Features
+
+- **Plan, approve, execute.** A plan is shown to a person first; every tool call that might change something needs a separate approval.
+- **Approvals bound to content.** An approval is a database row tied to a hash of exactly what was shown. A stale, replayed, expired or wrong-payload decision is refused and audited.
+- **Execution ledger.** Each tool call has one row before it runs, so a crash never repeats a write by accident. An unknown write outcome goes to a human (`retry`, `skip`, `done <what happened>`).
+- **Background workers with leases.** The API returns `202`; workers claim workflows with a lease and a fencing token. A dead worker's workflow is taken over; a zombie worker's writes are refused. Several API and worker processes can share one database.
+- **Untrusted tools.** Per-server approval policy, schema pinning by hash, argument validation, output limits, private-address blocking for `fetch`, and secrets scoped per server.
+- **API keys and roles** (`requester`, `approver`, `admin`), with an append-only audit log.
+- **Observability.** JSON logs with secret redaction, a per-workflow trace of every node, LLM call, tool call and retry, and token usage with optional cost.
+- **Tested.** A scripted fake model drives the real graph against a real PostgreSQL; CI runs lint, types, migration drift and the suite on every push.
 
 ## How a workflow runs
 
@@ -52,70 +63,64 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  CLI["CLI<br/>main.py"] --> G
-  API["FastAPI<br/>autoflow/api.py"] --> G
-  G["LangGraph workflow<br/>autoflow/graph.py"] --> LLM["Chat model<br/>init_chat_model"]
-  G --> MCP["MCP client<br/>langchain-mcp-adapters"]
-  MCP --> N["notes server<br/>FastMCP, this repo"]
-  MCP --> F["fetch server<br/>official, via uvx"]
-  G --> L["Execution ledger<br/>autoflow/ledger.py"]
-  G --> PG[("PostgreSQL<br/>checkpoints · workflows · tool_executions")]
-  L --> PG
-  N --> PG
+  C["Client<br/>curl / CLI"] --> A["API<br/>FastAPI"]
+  A --> DB[("PostgreSQL")]
+  W["Workers (1..N)"] --> DB
+  W --> G["LangGraph graph"]
+  G --> LLM["Chat model"]
+  G --> M["MCP servers<br/>notes, fetch"]
 ```
 
-- **One graph, two entry points.** The graph is built once in `autoflow/graph.py`. The CLI and the API both drive it through `run_graph`, so they behave the same way.
-- **The checkpoint is the source of truth.** Workflow status (awaiting approval, needs reconciliation, stopped, failed, rejected, completed) is derived from the LangGraph checkpoint and never stored separately, so the two can't disagree.
-- **Synchronous checkpoints.** The graph runs with `durability="sync"`, so a crash can't lose the last checkpoint. LangGraph's default writes checkpoints in the background.
-- **Any chat model.** The model is created with LangChain's `init_chat_model` from a `provider:model` string. Groq's `openai/gpt-oss-20b` is the default, and switching provider is a one-line config change.
+The API records intent and returns `202`. Workers claim queued workflows, run the graph and store the result. All coordination (queue, leases, approvals, ledger) is rows in PostgreSQL. More diagrams, with the workflow state machine, the approval sequence and the ledger decision flow, are in [docs/architecture.md](docs/architecture.md).
 
 ## Safety and reliability design
 
 ### Approvals fail closed
 
 - A tool call runs without approval only if its MCP annotations say `readOnlyHint: true`. A tool with no annotations is treated as a write.
-- When a tool batch is approved, only the calls that need approval are listed. Read-only calls in the same batch still run.
-- An API answer must echo the `interrupt_id` it is answering. If a retried request, a second browser tab or a late click approves a pause that has since changed, it gets `409` and approves nothing.
-- Checking the status and marking a workflow as running happen under one lock. A double-clicked answer gets `409` instead of running the plan twice.
+- An approval carries a `payload_hash` of what was shown. The decision must echo it, and the call that runs must match it.
+- A decision for an approval that is no longer the pending one gets `409` and approves nothing. A double click gets `409` instead of running the plan twice.
 
 ### MCP tools are untrusted
 
-The threat model:
-
-- **Read-only does not mean harmless.** A prompt-injected web page could get the model to search your notes (read-only, so no approval) and then `fetch` a URL that carries the results out.
-- **Annotations are claims, not guarantees.** A third-party server can mark a write tool as read-only.
-
-What Autoflow does about it:
-
-- **Per-server approval policy.** Setting `"approval": "always"` on a server in `mcp_servers.json` ignores its annotations and asks before every call.
-- **Secrets scoped per server.** A server receives only the environment variables listed under its `env`, so the LLM API key never reaches a third-party server. A missing variable stops startup with an error.
-- **Tool failures are data.** An unknown tool, an exception or a server-reported error becomes an error message to the model and never crashes the workflow.
+- **Read-only does not mean harmless.** A prompt-injected web page could get the model to search your notes (read-only, so no approval) and then `fetch` a URL that carries the results out. Output from untrusted servers taints the step, so later calls need approval.
+- **Annotations are claims.** `"approval": "always"` on a server in `mcp_servers.json` ignores its annotations and asks before every call.
+- **Schemas are pinned.** A tool whose name, description or schema hash no longer matches its pin in `mcp_servers.json` is not loaded.
+- **Secrets are scoped per server.** A server receives only the variables listed under its `env`.
+- **Tool failures are data.** An unknown tool, an exception or a server error becomes a message to the model and never crashes the workflow.
 
 ### Every tool call goes through an execution ledger
 
-Each call gets one row in `tool_executions` before it runs. The row is keyed by an idempotency key derived from the workflow, the model message and the call's position in it, never from the provider's call id. When a step runs again, for example after a crash, the ledger decides what to do with each call:
+Each call gets one row in `tool_executions` before it runs, keyed by workflow, model message and position. When a step runs again, for example after a crash, the ledger decides:
 
 | The call's row | Read-only or idempotent tool | Other writes |
 |---|---|---|
 | New | run | run |
-| Already succeeded or failed permanently | reuse the stored result, don't call again | reuse the stored result |
+| Already succeeded or failed permanently | reuse the stored result | reuse the stored result |
 | Started but not finished, timed out, or failed transiently | run again with the same key | **ask a person** (reconcile) |
 
-The ledger works with timeouts, retries and idempotent tools:
-
-- **Timeouts and retries.** Each tool call has a timeout (30 s by default). Transient errors, such as timeouts, dropped connections and MCP connection errors, are retried with exponential backoff and jitter, at most 3 attempts. Only safe calls are retried. A write that times out is recorded as `outcome_unknown` and is never retried silently.
-- **Idempotent tools.** A tool can declare an optional `idempotency_key` argument. Autoflow then hides that argument from the model, passes in the ledger key and treats the tool as safe to retry. The notes server's `save_note` works this way: a repeated key returns the earlier note instead of saving a second one.
-- **Model calls.** Planning and execution retry transient model errors: 408, 409, 429, 5xx and malformed tool-call output. A permanent error such as a rejected API key ends the workflow as `failed`. An exhausted transient error leaves it `stopped` and resumable.
+Timeouts apply to every call (30 s by default). Safe calls retry transient errors with backoff, at most 3 attempts. A write that times out is recorded as `outcome_unknown` and is never retried silently. A tool that accepts an `idempotency_key` argument is treated as safe to retry: the notes server's `save_note` returns the earlier note when it sees the same key.
 
 ## Getting started
 
-### Requirements
+### With Docker Compose
 
-- [uv](https://docs.astral.sh/uv/), which installs Python 3.12 and every dependency; `uvx` comes with it and runs the fetch server
-- PostgreSQL 16 running locally
-- An API key for the chat model; the default needs a [Groq](https://console.groq.com/) key
+```bash
+cp .env.example .env     # set GROQ_API_KEY and POSTGRES_PASSWORD
+docker compose up --build
+```
 
-### Setup
+This starts PostgreSQL, runs the migrations once, then starts the API on port 8000 and a worker. Create an API key:
+
+```bash
+docker compose run --rm api python -m autoflow.auth create alice admin
+```
+
+The key is printed once. See [docs/deployment.md](docs/deployment.md) for topologies, secrets, backups and retention.
+
+### Locally
+
+Requirements: [uv](https://docs.astral.sh/uv/) (installs Python 3.12 and the dependencies; `uvx` runs the fetch server), PostgreSQL 16, and an API key for the chat model (the default needs a [Groq](https://console.groq.com/) key).
 
 ```bash
 uv sync                          # create .venv with the locked dependencies
@@ -123,9 +128,52 @@ cp .env.example .env             # then set GROQ_API_KEY (and LLM_MODEL to switc
 createdb autoflow                # the app database
 createdb autoflow_test           # the test database
 uv run alembic upgrade head      # create or update the schema
+uv run python -m autoflow.auth create alice admin
+uv run uvicorn autoflow.api:app --reload   # interactive docs at http://127.0.0.1:8000/docs
 ```
 
 The app checks the schema at startup. If the database is behind, it stops and tells you to run `alembic upgrade head`.
+
+### Example session
+
+```bash
+KEY=<the key printed by auth create>
+
+# 1. Create a workflow. Returns 202 with status "queued". The Idempotency-Key makes a retry safe.
+curl -s -X POST localhost:8000/workflows \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-1' \
+  -d '{"request": "Summarise https://example.com into a note"}'
+
+# 2. Poll until it pauses (waits up to 10 s for a change).
+curl -s -H "Authorization: Bearer $KEY" "localhost:8000/workflows/<id>?wait=10"
+# status "awaiting approval": "pending" holds the plan, plus approval_id and payload_hash
+
+# 3. Approve the plan (approve, reject or revise), echoing approval_id and payload_hash.
+curl -s -X POST localhost:8000/workflows/<id>/approvals/<approval_id> \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"decision": "approve", "payload_hash": "<payload_hash>"}'
+
+# 4. Poll again. Each tool call that may change something pauses for its own approval.
+#    When it is "completed", read what happened and what it cost:
+curl -s -H "Authorization: Bearer $KEY" localhost:8000/workflows/<id>/trace
+curl -s -H "Authorization: Bearer $KEY" localhost:8000/workflows/<id>/usage
+```
+
+Sending the same `Idempotency-Key` and body again returns `200` with the same workflow. A different body with that key returns `409`. Every error body is `{"code", "message", "request_id"}`.
+
+| Method and path | What it does |
+|---|---|
+| `POST /workflows` | Queue a workflow from `{"request": "..."}`. `202`, or `200` for a repeated `Idempotency-Key` |
+| `GET /workflows/{id}?wait=0..30` | Status, plan, results, the pending pause. `wait` long-polls while it is queued or running |
+| `GET /workflows` | Your workflows, newest first (`status`, `limit`, `offset`) |
+| `POST /workflows/{id}/approvals/{approval_id}` | Approve, reject or revise a plan or a tool batch (approver, admin) |
+| `POST /workflows/{id}/reconcile` | Answer `retry`, `skip` or `done <text>` for an unknown write (approver, admin) |
+| `POST /workflows/{id}/resume` | Continue a `stopped` workflow |
+| `POST /workflows/{id}/cancel` | Cancel a workflow that is not running |
+| `GET /workflows/{id}/trace`, `/usage` | Run events; token totals and cost |
+| `GET /health`, `/ready` | Liveness and readiness (no key) |
+
+Full detail: [docs/reference/api.md](docs/reference/api.md).
 
 ### CLI
 
@@ -137,31 +185,9 @@ uv run python main.py open <id>    # continue one: answer a pending approval, re
 
 Ctrl-C at any pause keeps the workflow. `open` picks it up from where it stopped.
 
-### API
-
-```bash
-uv run uvicorn autoflow.api:app --reload   # interactive docs at http://127.0.0.1:8000/docs
-```
-
-| Method and path | What it does |
-|---|---|
-| `POST /workflows` | Create a workflow from `{"request": "..."}`. Returns `201` with the proposed plan, paused for approval |
-| `POST /workflows/{id}/answer` | Answer the pending pause with `{"answer": "...", "interrupt_id": "..."}` (plan, tool approval or reconcile) |
-| `POST /workflows/{id}/resume` | Continue a `stopped` workflow from its last checkpoint |
-| `GET /workflows/{id}` | Status, plan, results so far, the pending pause and its `interrupt_id` |
-| `GET /workflows` | The 20 newest workflows |
-
-Every workflow response has the same shape: `id`, `request`, `status`, `plan`, `results`, `pending` and `interrupt_id`, plus `error` when something went wrong. `pending.kind` is `plan`, `tool` or `reconcile`, so a client knows what it is being asked to approve.
-
-```bash
-curl -s -X POST localhost:8000/workflows -H 'Content-Type: application/json' \
-  -d '{"request": "Summarise https://example.com into a note"}'
-# then answer with the interrupt_id from the response
-curl -s -X POST localhost:8000/workflows/<id>/answer -H 'Content-Type: application/json' \
-  -d '{"answer": "yes", "interrupt_id": "<interrupt_id>"}'
-```
-
 ## Configuration
+
+Set in `.env` (see [.env.example](.env.example), which comments each one).
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -170,69 +196,66 @@ curl -s -X POST localhost:8000/workflows/<id>/answer -H 'Content-Type: applicati
 | `DATABASE_URL` | `postgresql://localhost:5432/autoflow` | The PostgreSQL database |
 | `TOOL_TIMEOUT_SECONDS` | `30` | Limit for a single tool call |
 | `LLM_TIMEOUT_SECONDS` | `60` | Limit for a single model request |
+| `TOOL_MAX_OUTPUT_BYTES` | `50000` | Largest tool result returned to the model |
+| `APPROVAL_TTL_SECONDS` | `86400` | How long a pending approval stays decidable |
+| `DB_POOL_SIZE` | `5` | Connections per pool; a process uses up to twice this |
+| `LEASE_TTL_SECONDS` | `60` | How long a worker owns a running workflow without a heartbeat |
+| `WORKER_POLL_SECONDS` | `1` | Sleep when nothing is runnable |
+| `WORKER_CONCURRENCY` | `2` | Workflows one worker process runs at once |
+| `RUN_EMBEDDED_WORKER` | `1` | `1`: the API also runs workers. `0`: run `python -m autoflow.worker` separately |
+| `LOG_LEVEL` | `INFO` | Level for JSON logs on stderr |
+| `MODEL_PRICES` | `{}` | USD per million tokens by model, for cost in `/usage`; unpriced means no cost |
 
-MCP servers are listed in [`mcp_servers.json`](mcp_servers.json), in `MultiServerMCPClient` format. Adding a server needs no code change. Per server, `env` lists the only variables it receives (`${VAR}` is expanded), and `"approval"` is `"annotations"` (the default) or `"always"`.
+`POSTGRES_PASSWORD` is read by Docker Compose only. MCP servers are listed in [`mcp_servers.json`](mcp_servers.json); adding one needs no code change. Per server, `env` lists the only variables it receives (`${VAR}` is expanded), and `"approval"` is `"annotations"` (the default) or `"always"`.
+
+## Verified failure scenarios
+
+[docs/reference/failure-scenarios.md](docs/reference/failure-scenarios.md) lists each failure the system is tested against and the test that proves it. A test fails if a named test goes missing. Examples:
+
+- a worker killed after a write ran but before its checkpoint: another worker takes over and does not repeat the write
+- a zombie worker whose lease was taken over: its ledger, approval and status writes are refused
+- two people answering one approval at once: exactly one wins
+- an MCP server killed during a write: the outcome is `outcome_unknown` and a human reconciles it
+- every database connection killed between steps: the workflow still completes, once
+- a secret inside an error message: never reaches logs, API bodies, run events or audit rows
 
 ## Testing
 
 ```bash
-uv run pytest     # needs PostgreSQL and the autoflow_test database
-uv run pyright    # type check
+uv run pytest                                  # needs PostgreSQL and the autoflow_test database
+uv run pytest --cov=autoflow --cov-report=term # coverage
+uv run ruff check .                            # lint
+uv run pyright                                 # types
 ```
 
-The suite has 206 tests. It never calls a real model: a scripted fake model drives the graph.
-
-The tests cover:
-- crash and resume mid tool batch
-- writes that time out after taking effect
-- retries with growing delays
-- stale and double approvals over the API
-- migrations, upgrading and downgrading
-- the real notes server over stdio
-
-The tests always use `autoflow_test` and never touch the app database.
+The suite has 596 tests and measures 96% line coverage of `autoflow/`. It never calls a real model: a scripted fake model drives the graph. Tests always use `autoflow_test` and never touch the app database. CI (`.github/workflows/ci.yml`) runs lint, pyright, the migrations plus a drift check, and the suite against a PostgreSQL service, and builds the Docker image. Fixtures and conventions: [docs/reference/testing.md](docs/reference/testing.md).
 
 ## Project layout
 
 ```
 autoflow/
-  graph.py        the LangGraph workflow, status, run_graph
-  nodes.py        plan, approve, execute, tools and reconcile nodes; retry and failure rules
-  ledger.py       the execution ledger (tool_executions)
-  execution.py    one tool call: timeout, classification, retries
-  mcp_client.py   starts the MCP servers from mcp_servers.json; approval policy, env scoping
-  tools.py        read-only and safe-to-repeat checks
-  api.py          FastAPI app
-  db.py           SQLAlchemy models, connection pool, LangGraph checkpointer
-  state.py  prompts.py  config.py
+  graph.py  nodes.py  state.py  prompts.py   the LangGraph workflow
+  ledger.py  execution.py  tools.py          the execution ledger and one tool call
+  approvals.py  policy.py  auth.py  audit.py approvals, tool policy, API keys, audit log
+  workflows.py  service.py  worker.py        stored status, leases, run loop
+  observability.py  runlog.py  tracing.py  usage.py   logs, run events, tokens
+  mcp_client.py  db.py  models.py  config.py
+  api/                                       FastAPI app, routes, auth dependencies
 mcp_servers/notes_server.py   a standalone MCP server: search, read, save and delete notes
 migrations/                   Alembic migrations
 main.py                       CLI
 tests/                        pytest suite
+docs/                         architecture.md, deployment.md, reference/
+Dockerfile  docker-compose.yml  .github/workflows/ci.yml
 ```
 
 ## Known limits
 
-- **No authentication yet.** Anyone who can reach the API can create and approve workflows. Run it on localhost only until the security phase lands.
-- **Single API worker.** The lock that prevents double execution lives in one process. More workers would need a PostgreSQL advisory lock or leases.
-- **Requests block.** Creating or answering a workflow waits until it next pauses or ends.
-- **Running or stopped?** A workflow running in another process looks `stopped`. `main.py open` asks before resuming for that reason; `POST /resume` can't ask.
-- **Concurrent resumes of one workflow are unsupported.** The ledger still guarantees one row per call.
-- **Ledger and checkpoint commit separately.** A database outage between the two leaves a `started` row, which the next resume treats as unknown and sends to reconciliation.
-- **The fetch server trusts its annotations by default,** to keep the demo usable. Set `"approval": "always"` on it for untrusted use.
-- **Alembic loads the app config,** so `LLM_MODEL` and `GROQ_API_KEY` must be set even to run a migration.
+The full list is in [docs/reference/known-limits.md](docs/reference/known-limits.md). The ones that matter first:
 
-## Roadmap
-
-| Phase | Scope | Status |
-|---|---|---|
-| Core graph | Plan, approve and execute in the CLI | Done |
-| Persistence | PostgreSQL checkpointer and workflow history | Done |
-| API | FastAPI with interrupt-bound approvals | Done |
-| MCP tools | Config-driven MCP client, notes server, tool approvals, per-server policy | Done |
-| Recovery | Model retries, resume of stopped workflows (CLI and API) | Done |
-| Execution reliability | Alembic, execution ledger, tool timeouts and retries, reconciliation, idempotent tools, sync checkpoints, explicit failure outcomes | Done |
-| Security and approvals | Tool allowlist and argument validation, output limits, blocking private addresses in fetch, API keys and roles, hash-bound approvals, audit log | Planned |
-| Backend and database | Background worker with leases, `202` and polling, `Idempotency-Key`, stored lifecycle status | Planned |
-| Observability | Structured logs with redaction, run events, token usage, health checks, failure tests | Planned |
-| Production readiness | Docker and Compose, CI (ruff, pyright, pytest, migration drift), architecture docs | Planned |
+- **No MCP reconnect.** A tool server that dies mid-run is classified and recorded correctly, but it stays dead until the process restarts, and `/ready` cannot see it.
+- **Running workflows cannot be cancelled,** and a worker stopped mid-run leaves its workflow `running` until the lease expires (60 s by default).
+- **No API key revoke or rotate command** yet, and no rate limiting.
+- **Logs redact known secrets only.** Ledger rows and checkpoints still hold unredacted tool arguments and results.
+- **No TLS, metrics endpoint or registry publishing.** Put the API behind your own proxy.
+- **The Docker setup is built by CI** but a manual `docker compose up` on a Docker host is not yet recorded.

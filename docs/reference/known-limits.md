@@ -37,3 +37,11 @@ These are the plan's deliberate deviations; see the roadmap's Phase 4 section.
 - **Run events are not fenced:** a zombie worker can still write `run_events` (under its stale `run_attempt`) until its run is cancelled; the attempt number tells them apart.
 - **Redaction gaps:** env names ending `_KEY` or `_PASSWORD` (for example `AWS_SECRET_ACCESS_KEY`, `PGPASSWORD`), `Authorization: Basic`, a lowercase `bearer`, and the second word of a quoted multi-word password are not matched; a source line like `token = x` in a traceback is redacted as a false positive.
 - **`/ready` under load:** its 2 s timeout includes waiting for a pooled connection, so a saturated pool reads as not ready; it does not check the checkpointer pool. The CLI (`main.py`) does not call `configure_logging`.
+
+## Known limits after phase 6 (production and portfolio readiness)
+- **Docker is built by CI, not yet exercised by hand:** the image and Compose file were written on a machine without Docker. A manual `docker compose up` and the README `curl` session on a Docker host are still to be recorded.
+- **No API key revoke or rotate command:** `python -m autoflow.auth` only has `create`. Make a new actor and stop using the old key.
+- **No TLS, metrics endpoint, image publishing or orchestrator manifests.** Run the API behind your own proxy.
+- **`fetch` needs network on first start:** the MCP server is fetched with `uvx` into the container user's home, which is not a volume, so a rebuilt container downloads it again.
+- **CI does not enforce a coverage threshold** and does not run the Compose stack, only builds the image.
+- **Lint scope:** ruff checks rules E and F only; there is no formatter or import sorting.

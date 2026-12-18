@@ -1,4 +1,5 @@
 import os
+from functools import lru_cache
 
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
@@ -16,4 +17,8 @@ WORKER_CONCURRENCY: int = int(os.getenv("WORKER_CONCURRENCY", "2"))
 RUN_EMBEDDED_WORKER: bool = os.getenv("RUN_EMBEDDED_WORKER", "1") == "1"
 LLM_TIMEOUT_SECONDS: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
 
-llm = init_chat_model(os.environ["LLM_MODEL"], timeout=LLM_TIMEOUT_SECONDS)
+
+
+@lru_cache(maxsize=None)
+def get_llm():
+    return init_chat_model(os.environ["LLM_MODEL"], timeout=LLM_TIMEOUT_SECONDS)

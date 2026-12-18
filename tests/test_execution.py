@@ -244,7 +244,7 @@ async def _noop(**kwargs):
 
 
 def test_llm_has_a_request_timeout():
-    assert autoflow.config.llm.request_timeout == autoflow.config.LLM_TIMEOUT_SECONDS  # type: ignore[attr-defined]
+    assert autoflow.config.get_llm().request_timeout == autoflow.config.LLM_TIMEOUT_SECONDS  # type: ignore[attr-defined]
 
 
 async def test_ledger_failure_after_a_successful_call_propagates(ledger_tools, monkeypatch):
@@ -453,7 +453,7 @@ async def test_secrets_in_a_tool_error_are_redacted_before_the_model_or_the_ledg
     monkeypatch.setenv("GROQ_API_KEY", "gsk_toolerrorsecret000")
 
     async def leaky(text: str) -> str:
-        raise RuntimeError(f"failed with key gsk_toolerrorsecret000 at postgresql://u:pw-leak-123@h/db")
+        raise RuntimeError("failed with key gsk_toolerrorsecret000 at postgresql://u:pw-leak-123@h/db")
 
     tool = StructuredTool.from_function(coroutine=leaky, name="leaky", description="d")
     monkeypatch.setattr(mcp_client, "tools", [*mcp_client.tools, tool])

@@ -916,7 +916,8 @@ async def test_read_only_non_egress_call_after_taint_runs_freely(fake, taint_too
 
 async def test_write_that_is_also_egress_gets_the_write_reason(fake, taint_tools, graph):
     both = ToolPolicy(klass="write", egress=True)
-    autoflow.mcp_client.tools.append(StructuredTool.from_function(lambda: "ok", name="post", description="Posts.", metadata={"policy": both}))
+    tool = StructuredTool.from_function(lambda: "ok", name="post", description="Posts.", metadata={"policy": both})
+    autoflow.mcp_client.tools.append(tool)
     fake.steps = ["post"]
     fake.replies = [calls(tc("untrusted_read", {}, "1")), calls(tc("post", {}, "2"))]
     _, result = await approved(graph)
