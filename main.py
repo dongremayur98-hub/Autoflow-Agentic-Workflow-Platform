@@ -1,19 +1,19 @@
 import asyncio
 import json
+import os
 import sys
 import threading
 from uuid import uuid4
 
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command
 from psycopg import OperationalError
 
 from autoflow import approvals, audit, workflows
 from autoflow.db import SchemaOutOfDate, close_db, init_db
-from autoflow.graph import build_graph, config_for, run_graph, workflow_status
+from autoflow.graph import build_graph, config_for
 from autoflow.mcp_client import ToolServerError, close_tools, connect_tools
 from autoflow.nodes import reconcile_answer
-from autoflow.state import WorkflowState
+from autoflow.service import run_now
 
 
 async def ask(prompt: str) -> str:
@@ -99,18 +99,38 @@ async def decide_pending(workflow_id: str, pending: dict) -> str:
     return "resume"
 
 
+async def release(workflow_id: str, owner: str):
+    # Ctrl-C leaves a live lease behind; give it back so the next `open` doesn't have to wait it out.
+    row = await workflows.get(workflow_id)
+    if row and row.status == workflows.RUNNING and row.lease_owner == owner:
+        await workflows.finish(workflows.Fence(workflow_id, owner, row.run_attempt), workflows.STOPPED)
+
+
 async def drive(graph: CompiledStateGraph, workflow_id: str, request: str | None = None):
     config = config_for(workflow_id)
+    owner = f"cli-{os.getpid()}"
+    busy = False
     try:
         if request is not None:
-            await run_graph(graph, WorkflowState(request=request), config)
-        elif workflow_status(await graph.aget_state(config)) == "stopped":
-            # A stopped-looking workflow may still be running in another terminal or the API; only the user can tell.
-            prompt = "\nThis workflow stopped. Resume it? Say no if it may still be running elsewhere. (yes / no)\n> "
-            if (await ask(prompt)).strip().lower() in ("yes", "y"):
-                await run_graph(graph, None, config)
-        snapshot = await graph.aget_state(config)
-        while snapshot.interrupts:
+            await workflows.create(workflow_id, request)
+            await run_now(graph, workflow_id, owner, allowed_from=(workflows.QUEUED,))
+        else:
+            row = await workflows.get(workflow_id)
+            if row and row.status == workflows.STOPPED:
+                prompt = "\nThis workflow stopped. Resume it? (yes / no)\n> "
+                if (await ask(prompt)).strip().lower() in ("yes", "y"):
+                    await run_now(graph, workflow_id, owner, allowed_from=(workflows.STOPPED,))
+            elif row and row.status == workflows.RUNNING:
+                # A claim succeeds only when the lease has expired; otherwise someone is running it.
+                await run_now(graph, workflow_id, owner, allowed_from=())
+        row = await workflows.get(workflow_id)
+        if row and row.status == workflows.RUNNING and row.lease_owner != owner:
+            print(f"Workflow is running (owner {row.lease_owner}); try again later.")
+            busy = True
+        while not busy and row and row.status in (workflows.AWAITING, workflows.RECONCILE):
+            snapshot = await graph.aget_state(config)
+            if not snapshot.interrupts:
+                break
             pending = snapshot.interrupts[0].value
             if pending["kind"] == "reconcile":
                 answer = ""
@@ -121,32 +141,39 @@ async def drive(graph: CompiledStateGraph, workflow_id: str, request: str | None
                 await audit.record(
                     "reconcile_decided", workflow_id=workflow_id, actor="cli", decision=parsed[0] if parsed else "invalid"
                 )
-                await run_graph(graph, Command(resume=answer), config)
+                await run_now(graph, workflow_id, owner, allowed_from=(workflows.RECONCILE,), resume_value=answer)
             else:
                 outcome = await decide_pending(workflow_id, pending)
                 if outcome == "stop":
                     break
                 if outcome == "resume":
-                    await run_graph(graph, Command(resume="decided"), config)
-            snapshot = await graph.aget_state(config)
+                    await run_now(graph, workflow_id, owner, allowed_from=(workflows.AWAITING,), resume_value="decided")
+            row = await workflows.get(workflow_id)
     except (KeyboardInterrupt, EOFError):
         pass
     except asyncio.CancelledError:
         uncancel()
     except Exception as e:
         print(f"\nError: {e}")
+    if busy:
+        return
 
-    snapshot = await graph.aget_state(config)
-    status = workflow_status(snapshot)
-    if status in ("awaiting approval", "needs reconciliation"):
+    await release(workflow_id, owner)
+    row = await workflows.get(workflow_id)
+    status = row.status if row else "not found"
+    if status in (workflows.AWAITING, workflows.RECONCILE):
         print(f"\nSaved. Continue with: uv run python main.py open {workflow_id}")
-    elif status == "completed":
-        for step, output in zip(snapshot.values["plan"], snapshot.values["results"]):
+    elif status == workflows.COMPLETED:
+        values = (await graph.aget_state(config)).values
+        for step, output in zip(values["plan"], values["results"]):
             print(f"\n## {step}\n{output}")
-    elif status == "stopped":
+    elif status == workflows.STOPPED:
+        if row and row.error_code:
+            print(f"\nError: {row.error_code}")
         print(f"\nWorkflow stopped. Resume with: uv run python main.py open {workflow_id}")
-    elif status == "failed":
-        print(f"\nWorkflow failed: {snapshot.values.get('error') or 'it ended without a result for every step'}")
+    elif status == workflows.FAILED:
+        values = (await graph.aget_state(config)).values
+        print(f"\nWorkflow failed: {values.get('error') or 'it ended without a result for every step'}")
     else:
         print(f"\nWorkflow {status}.")
 
@@ -154,22 +181,20 @@ async def drive(graph: CompiledStateGraph, workflow_id: str, request: str | None
 async def new(graph: CompiledStateGraph):
     request = (await ask("What should the workflow do?\n> ")).strip()
     workflow_id = uuid4().hex
-    await workflows.create(workflow_id, request)
     print(f"Workflow {workflow_id}")
     await drive(graph, workflow_id, request)
 
 
-async def history(graph: CompiledStateGraph):
+async def history():
     rows = await workflows.list_workflows()
     if not rows:
         print("No workflows yet.")
     for w in rows:
-        status = workflow_status(await graph.aget_state(config_for(w.id)))
-        print(f"{w.id}  {w.created_at:%Y-%m-%d %H:%M}  {status:<20}  {w.request[:60]}")
+        print(f"{w.id}  {w.created_at:%Y-%m-%d %H:%M}  {w.status:<20}  {w.request[:60]}")
 
 
 async def open_workflow(graph: CompiledStateGraph, workflow_id: str):
-    if workflow_status(await graph.aget_state(config_for(workflow_id))) == "not found":
+    if await workflows.get(workflow_id) is None:
         print("No workflow with that id.")
         return
     await drive(graph, workflow_id)
@@ -182,7 +207,7 @@ async def run(args: list[str]) -> int:
             await connect_tools()
             await new(graph)
         elif args[0] == "history":
-            await history(graph)
+            await history()
         elif args[0] == "open" and len(args) == 2:
             await connect_tools()
             await open_workflow(graph, args[1])

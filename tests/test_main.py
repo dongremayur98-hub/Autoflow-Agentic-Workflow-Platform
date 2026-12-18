@@ -10,7 +10,7 @@ import main
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from autoflow import approvals, audit
+from autoflow import approvals, audit, workflows
 from autoflow.db import SchemaOutOfDate, engine
 from autoflow.models import Approval
 from autoflow.graph import build_graph, config_for, workflow_status
@@ -76,7 +76,7 @@ async def test_llm_error_mid_execution_reports_without_traceback(fake, monkeypat
     answers(monkeypatch, "yes")
     await main.drive(graph, uuid4().hex, request="do x")
     out = capsys.readouterr().out
-    assert "LLM unavailable" in out
+    assert "Error: RuntimeError" in out
     assert "Workflow stopped." in out
 
 
@@ -132,7 +132,7 @@ async def test_open_after_an_interrupted_write_asks_how_it_ended(fake, ledger_to
     workflow_id = uuid4().hex
     answers(monkeypatch, "yes", "yes")  # approve the plan and the write; recording its result then fails
     await main.drive(graph, workflow_id, request="do x")
-    assert "database down" in capsys.readouterr().out
+    assert "Error: RuntimeError" in capsys.readouterr().out
 
     prompts = answers(monkeypatch, "yes", "maybe", "skip")  # confirm the resume; a bad answer asks again
     await main.open_workflow(graph, workflow_id)
@@ -391,3 +391,73 @@ async def test_cli_reconcile_decision_is_audited_without_the_text(
     await main.open_workflow(graph, workflow_id)
     events = await audit.events("reconcile_decided", workflow_id)
     assert [(e.actor, e.detail) for e in events] == [("cli", {"decision": "invalid"}), ("cli", {"decision": "done"})]
+
+
+async def test_open_a_running_workflow_does_not_start_a_second_run(fake, monkeypatch, capsys, graph):
+    workflow_id = uuid4().hex
+    await workflows.create(workflow_id, "do x")
+    assert await workflows.claim(workflow_id, "someone-else", 60, (workflows.QUEUED,))
+    runs = []
+
+    async def spy(*args, **kwargs):
+        runs.append(args)
+
+    monkeypatch.setattr(graph, "ainvoke", spy)
+    prompts = answers(monkeypatch)
+    await main.open_workflow(graph, workflow_id)
+    assert runs == [] and prompts == []
+    assert "Workflow is running (owner someone-else); try again later." in capsys.readouterr().out
+    row = await workflows.get(workflow_id)
+    assert row and row.status == workflows.RUNNING and row.lease_owner == "someone-else"
+
+
+async def test_open_a_crashed_workflow_with_an_expired_lease_resumes_it(fake, monkeypatch, capsys, graph):
+    workflow_id = uuid4().hex
+    await workflows.create(workflow_id, "do x")
+    assert await workflows.claim(workflow_id, "crashed", -1, (workflows.QUEUED,))
+    answers(monkeypatch, "yes")
+    await main.open_workflow(graph, workflow_id)
+    out = capsys.readouterr().out
+    assert "try again later" not in out
+    assert "## write the memo\nresult 2" in out
+    row = await workflows.get(workflow_id)
+    assert row and row.status == workflows.COMPLETED and row.lease_owner is None
+
+
+async def test_history_lists_stored_status_without_reading_checkpoints(monkeypatch, capsys):
+    await workflows.create(uuid4().hex, "stored status marker")
+    assert main.history.__code__.co_argcount == 0
+    await main.history()
+    assert "queued" in capsys.readouterr().out
+
+
+async def test_new_workflow_row_ends_with_the_projected_status(fake, monkeypatch, graph):
+    answers(monkeypatch, "yes")
+    workflow_id = uuid4().hex
+    await main.drive(graph, workflow_id, request="do x")
+    row = await workflows.get(workflow_id)
+    assert row and row.status == workflows.COMPLETED and row.lease_owner is None
+
+    answers(monkeypatch, KeyboardInterrupt)
+    second = uuid4().hex
+    await main.drive(graph, second, request="do y")
+    row = await workflows.get(second)
+    assert row and row.status == workflows.AWAITING
+
+
+async def test_ctrl_c_mid_run_releases_the_lease(fake, monkeypatch, graph):
+    started = asyncio.Event()
+
+    async def hang(prompt):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fake, "ainvoke", hang)
+    answers(monkeypatch, "yes")
+    workflow_id = uuid4().hex
+    task = asyncio.create_task(main.drive(graph, workflow_id, request="do x"))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    await task
+    row = await workflows.get(workflow_id)
+    assert row and row.status == workflows.STOPPED and row.lease_owner is None
