@@ -8,7 +8,7 @@ from langgraph.graph import END, START, StateGraph
 from sqlalchemy import text
 from typing_extensions import TypedDict
 
-from autoflow import runlog, service, workflows
+from autoflow import runlog, service, tracing, workflows
 from autoflow.db import engine
 from autoflow.tracing import TraceHandler
 
@@ -73,7 +73,7 @@ async def test_a_pause_for_approval_is_not_recorded_as_an_error(fake, fake_tools
 async def test_a_failing_node_that_is_retried_shows_error_then_retry_then_ok(fake, fake_tools, app_graph, wid):
     fake.failures = [ConnectionError("boom"), None]
     await run_to_pause(app_graph, wid)
-    plan = [e for e in await runlog.events(wid) if e.name == "plan"]
+    plan = [e for e in await runlog.events(wid) if e.name == "plan" and e.kind in ("node", "retry")]
     assert [(e.kind, e.status) for e in plan] == [("node", "error"), ("retry", "ok"), ("node", "ok")]
     assert plan[0].detail["error_class"] == "ConnectionError"
     assert plan[1].detail["attempt"] == 2
@@ -91,10 +91,18 @@ async def test_llm_event_without_usage_metadata_omits_tokens(database):
 
 
 async def test_a_handler_bug_does_not_fail_the_run(fake, fake_tools, app_graph, wid, monkeypatch):
-    async def broken(*args, **kwargs):
-        raise RuntimeError("trace down")
+    def broken(started):
+        raise RuntimeError("trace bug")
 
-    monkeypatch.setattr(runlog, "record", broken)
+    monkeypatch.setattr(tracing, "millis", broken)
+    assert await run_to_pause(app_graph, wid) == workflows.AWAITING
+
+
+async def test_a_failing_event_insert_does_not_fail_the_run(fake, fake_tools, app_graph, wid, monkeypatch):
+    def broken():
+        raise RuntimeError("trace db down")
+
+    monkeypatch.setattr(runlog, "session", broken)
     assert await run_to_pause(app_graph, wid) == workflows.AWAITING
 
 

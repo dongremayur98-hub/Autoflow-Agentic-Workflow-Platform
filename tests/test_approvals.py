@@ -3,7 +3,9 @@ import asyncio
 import pytest
 from sqlalchemy import text
 
-from autoflow import approvals
+from uuid import uuid4
+
+from autoflow import approvals, runlog
 from autoflow.db import engine
 from tests.conftest import empty_ledger
 
@@ -130,3 +132,11 @@ async def test_request_stores_the_payload_without_nul_but_hashes_it_with_nul():
     # A NUL-only edit is a different payload for the same round.
     with pytest.raises(ValueError):
         await approvals.request("w1", approvals.TOOL_BATCH, 0, nul_batch("ab"))
+
+
+async def test_requesting_an_approval_records_one_event_even_when_requested_twice():
+    workflow_id = f"w-{uuid4().hex[:8]}"
+    row = await approvals.request(workflow_id, approvals.PLAN, 0, PAYLOAD)
+    await approvals.request(workflow_id, approvals.PLAN, 0, PAYLOAD)
+    events = [e for e in await runlog.events(workflow_id) if e.kind == "approval"]
+    assert [(e.name, e.detail) for e in events] == [(approvals.PLAN, {"approval_id": row.id})]

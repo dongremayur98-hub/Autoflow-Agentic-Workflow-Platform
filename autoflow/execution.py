@@ -1,5 +1,6 @@
 import asyncio
 import random
+import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -9,7 +10,7 @@ from langchain_core.tools import BaseTool
 from langchain_core.messages.tool import ToolCall
 from mcp.shared.exceptions import McpError
 
-from autoflow import ledger, mcp_client
+from autoflow import ledger, mcp_client, runlog
 from autoflow.config import TOOL_TIMEOUT_SECONDS
 from autoflow.models import ToolExecution
 from autoflow.policy import shape_output
@@ -18,16 +19,23 @@ from autoflow.workflows import Fence
 
 TOOL_MAX_ATTEMPTS = 3
 BACKOFF_BASE = 0.5
+# A module attribute, so a test can replace the sleep without patching asyncio for the whole process.
+sleep = asyncio.sleep
 
 
 # Verified: a server-side tool error comes back as a ToolMessage(status="error"), not an exception;
 # mcp reports a closed connection as McpError -32000 and its own request timeout as McpError 408.
 def classify(exc: BaseException) -> Literal["transient", "permanent"]:
+    exc = mcp_client.first_error(exc)
     if isinstance(exc, (TimeoutError, ConnectionError, OSError, anyio.ClosedResourceError, anyio.BrokenResourceError)):
         return "transient"
     if isinstance(exc, McpError) and exc.error.code in (408, -32000):
         return "transient"
     return "permanent"
+
+
+def millis(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
 
 
 @dataclass
@@ -51,17 +59,25 @@ async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str,
     policy = policy_of(tool)
     timeout = (policy.timeout_s if policy else None) or TOOL_TIMEOUT_SECONDS
     for attempt in range(attempts):
+        started = time.monotonic()
         try:
             async with asyncio.timeout(timeout):
                 reply = await tool.ainvoke(call)
         except Exception as e:
+            kind = classify(e)
+            # Never args or results: a tool's content is not ours to copy into a trace.
+            await runlog.record(
+                "tool", tool.name, status="error", duration_ms=millis(started), attempt=attempt + 1, safe=safe, classification=kind
+            )
             reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             if isinstance(e, TimeoutError):
                 reason = f"timed out after {timeout:g} seconds"
-            if classify(e) == "permanent":
+            if kind == "permanent":
                 return ledger.FAILED_PERMANENT, error_message(call, reason)
             if attempt + 1 < attempts:
-                await asyncio.sleep(BACKOFF_BASE * 2**attempt * (1 + random.random() / 2))
+                delay = BACKOFF_BASE * 2**attempt * (1 + random.random() / 2)
+                await runlog.record("retry", tool.name, attempt=attempt + 2, delay_s=round(delay, 3))
+                await sleep(delay)
                 continue
             # A write may have happened before the failure, so we can't call it failed.
             unknown = f"{reason}. The result is unknown: the action may or may not have been done."
@@ -69,7 +85,11 @@ async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str,
                 return ledger.OUTCOME_UNKNOWN, error_message(call, unknown)
             return ledger.FAILED_TRANSIENT, error_message(call, unknown if tool.name in mcp_client.idempotent else reason)
         if reply.status == "error":
+            await runlog.record(
+                "tool", tool.name, status="error", duration_ms=millis(started), attempt=attempt + 1, safe=safe, classification="permanent"
+            )
             return ledger.FAILED_PERMANENT, error_message(call, text_of(reply.content))
+        await runlog.record("tool", tool.name, duration_ms=millis(started), attempt=attempt + 1, safe=safe)
         return ledger.SUCCEEDED, reply
     raise ValueError("TOOL_MAX_ATTEMPTS must be at least 1")
 

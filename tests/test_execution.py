@@ -1,5 +1,6 @@
 import asyncio
 from typing import cast
+from uuid import uuid4
 
 import pytest
 from langchain_core.messages import ToolMessage
@@ -10,9 +11,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import autoflow.config
-from autoflow import execution, ledger, mcp_client
+from autoflow import execution, ledger, mcp_client, runlog
 from autoflow.db import engine
 from autoflow.models import ToolExecution
+from autoflow.observability import bind
 from autoflow.execution import classify, execute_call, stored_message
 from autoflow.policy import ToolPolicy, shape_output
 from autoflow.tools import find_tool, is_safe_to_repeat
@@ -96,7 +98,7 @@ async def test_retry_delays_grow(ledger_tools, monkeypatch):
         await real_sleep(0)
 
     monkeypatch.setattr(execution, "BACKOFF_BASE", 1.0)
-    monkeypatch.setattr(execution.asyncio, "sleep", record)
+    monkeypatch.setattr(execution, "sleep", record)
     ledger_tools.fail_first = 2
     await run("flaky_lookup", {"q": "a"}, "k1", True)
     assert len(delays) == 2
@@ -409,3 +411,39 @@ async def test_error_of_a_tool_without_policy_is_unchanged(ledger_tools):
     tool.metadata = {"readOnlyHint": True}
     _, result = await run_policy(cast(BaseTool, tool))
     assert result.message.content == "Tool failed: " + "E" * 500
+
+
+async def traced(name: str, args: dict, key: str, safe: bool):
+    workflow_id = f"w-{uuid4().hex[:8]}"
+    with bind(workflow_id=workflow_id):
+        result = await run(name, args, key, safe)
+    return workflow_id, result
+
+
+async def test_each_tool_attempt_is_an_event_and_a_retry_is_recorded(ledger_tools):
+    ledger_tools.fail_first = 1
+    workflow_id, _ = await traced("flaky_lookup", {"q": "a"}, "k1", True)
+    events = await runlog.events(workflow_id)
+    assert [(e.kind, e.status) for e in events] == [("tool", "error"), ("retry", "ok"), ("tool", "ok")]
+    assert events[0].detail["classification"] == "transient"
+    assert events[0].detail["attempt"] == 1 and events[2].detail["attempt"] == 2
+    assert events[1].detail["delay_s"] > 0
+    assert all(e.name == "flaky_lookup" for e in events) and all(e.duration_ms is not None for e in events if e.kind == "tool")
+
+
+async def test_tool_events_hold_no_args_or_results(ledger_tools):
+    workflow_id, _ = await traced("lookup", {"q": "SECRET-ARG"}, "k1", True)
+    events = await runlog.events(workflow_id)
+    assert [e.kind for e in events] == ["tool"]
+    assert "SECRET-ARG" not in str(events[0].detail) and "result" not in events[0].detail
+
+
+async def test_exception_group_from_a_write_is_outcome_unknown(ledger_tools, monkeypatch):
+    async def grouped(text: str) -> str:
+        raise BaseExceptionGroup("g", [ConnectionError("closed")])
+
+    tool = StructuredTool.from_function(coroutine=grouped, name="gwrite", description="writes")
+    monkeypatch.setattr(mcp_client, "tools", [*mcp_client.tools, tool])
+    _, (_, result) = await traced("gwrite", {"text": "x"}, "kg", False)
+    assert result.status == ledger.OUTCOME_UNKNOWN
+    assert classify(BaseExceptionGroup("g", [ConnectionError("closed")])) == "transient"
