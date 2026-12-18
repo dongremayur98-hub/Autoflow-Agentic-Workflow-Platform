@@ -39,7 +39,7 @@ These are the plan's deliberate deviations; see the roadmap's Phase 4 section.
 - **`/ready` under load:** its 2 s timeout includes waiting for a pooled connection, so a saturated pool reads as not ready; it does not check the checkpointer pool. The CLI (`main.py`) does not call `configure_logging`.
 
 ## Known limits after phase 6 (production and portfolio readiness)
-- **Docker is built by CI, not yet exercised by hand:** the image and Compose file were written on a machine without Docker. A manual `docker compose up` and the README `curl` session on a Docker host are still to be recorded.
+- **Docker is untested:** the image and Compose file were written on a machine without Docker. A green CI `image` job, a manual `docker compose up` and the README `curl` session are still to be recorded.
 - **No API key revoke or rotate command:** `python -m autoflow.auth` only has `create`. Make a new actor and stop using the old key.
 - **No TLS, metrics endpoint, image publishing or orchestrator manifests.** Run the API behind your own proxy.
 - **`fetch` needs network on first start:** the MCP server is fetched with `uvx` into the container user's home, which is not a volume, so a rebuilt container downloads it again.

@@ -28,7 +28,9 @@ services:
 
   api:
     <<: *app
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     environment:
       <<: *app-env
       RUN_EMBEDDED_WORKER: "0"
@@ -45,7 +47,9 @@ services:
 
   worker:
     <<: *app
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     command: ["python", "-m", "autoflow.worker"]
     depends_on:
       migrate:

@@ -2,7 +2,7 @@
   "notes": {
     "transport": "stdio",
     "command": "uv",
-    "args": ["run", "python", "mcp_servers/notes_server.py"],
+    "args": ["run", "--no-sync", "python", "mcp_servers/notes_server.py"],
     "env": {"DATABASE_URL": "${DATABASE_URL}"},
     "policy": {"tools": {
       "search_notes": {"class": "read", "sha256": "d95f745b847c33c9c499fab4deea2c440867d166eb75324f6f5ac15f4df576de"},

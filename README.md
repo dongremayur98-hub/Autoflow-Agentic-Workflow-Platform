@@ -191,9 +191,9 @@ Set in `.env` (see [.env.example](.env.example), which comments each one).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LLM_MODEL` | `groq:openai/gpt-oss-20b` | `provider:model` for `init_chat_model`. Another provider needs its LangChain package installed |
+| `LLM_MODEL` | required (`.env.example` uses `groq:openai/gpt-oss-20b`) | `provider:model` for `init_chat_model`. Another provider needs its LangChain package installed |
 | `GROQ_API_KEY` | none | Key for the default provider |
-| `DATABASE_URL` | `postgresql://localhost:5432/autoflow` | The PostgreSQL database |
+| `DATABASE_URL` | required (`.env.example` uses `postgresql://localhost:5432/autoflow`) | The PostgreSQL database |
 | `TOOL_TIMEOUT_SECONDS` | `30` | Limit for a single tool call |
 | `LLM_TIMEOUT_SECONDS` | `60` | Limit for a single model request |
 | `TOOL_MAX_OUTPUT_BYTES` | `50000` | Largest tool result returned to the model |
@@ -228,7 +228,7 @@ uv run ruff check .                            # lint
 uv run pyright                                 # types
 ```
 
-The suite has 596 tests and measures 96% line coverage of `autoflow/`. It never calls a real model: a scripted fake model drives the graph. Tests always use `autoflow_test` and never touch the app database. CI (`.github/workflows/ci.yml`) runs lint, pyright, the migrations plus a drift check, and the suite against a PostgreSQL service, and builds the Docker image. Fixtures and conventions: [docs/reference/testing.md](docs/reference/testing.md).
+The suite has 598 tests and measures 96% line coverage of `autoflow/`. It never calls a real model: a scripted fake model drives the graph. Tests always use `autoflow_test` and never touch the app database. The CI workflow (`.github/workflows/ci.yml`) is meant to run lint, pyright, the migrations plus a drift check and the suite against a PostgreSQL service, and to build the Docker image; its first run on GitHub is not yet confirmed green. Fixtures and conventions: [docs/reference/testing.md](docs/reference/testing.md).
 
 ## Project layout
 
@@ -258,4 +258,4 @@ The full list is in [docs/reference/known-limits.md](docs/reference/known-limits
 - **No API key revoke or rotate command** yet, and no rate limiting.
 - **Logs redact known secrets only.** Ledger rows and checkpoints still hold unredacted tool arguments and results.
 - **No TLS, metrics endpoint or registry publishing.** Put the API behind your own proxy.
-- **The Docker setup is built by CI** but a manual `docker compose up` on a Docker host is not yet recorded.
+- **The Docker image and Compose file are untested.** They were written without Docker available; neither a green CI build nor a manual `docker compose up` is recorded yet.
