@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 import pytest
 
@@ -10,7 +11,7 @@ pytestmark = pytest.mark.anyio
 
 
 async def add_llm_call(workflow_id: str, model: str, tokens: tuple[int, int] | None = (10, 5)) -> None:
-    counts = {}
+    counts: dict[str, Any] = {}
     if tokens:
         counts = {"input_tokens": tokens[0], "output_tokens": tokens[1], "total_tokens": sum(tokens)}
     await runlog.record("llm", model, workflow_id=workflow_id, duration_ms=3, model=model, **counts)
