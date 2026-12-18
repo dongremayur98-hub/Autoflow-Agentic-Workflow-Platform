@@ -10,7 +10,7 @@ from langchain_core.tools import BaseTool
 from langchain_core.messages.tool import ToolCall
 from mcp.shared.exceptions import McpError
 
-from autoflow import ledger, mcp_client, runlog
+from autoflow import ledger, mcp_client, observability, runlog
 from autoflow.config import TOOL_TIMEOUT_SECONDS
 from autoflow.models import ToolExecution
 from autoflow.policy import shape_output
@@ -51,10 +51,11 @@ def text_of(content: str | list) -> str:
 
 
 def error_message(call: ToolCall, text: str) -> ToolMessage:
-    return ToolMessage(content=f"Tool failed: {text}", tool_call_id=call["id"] or "", name=call["name"], status="error")
+    # Exception text can carry a URL with a password or a key; it goes to the model, the checkpoint and the ledger.
+    return ToolMessage(content=f"Tool failed: {observability.redact(text)}", tool_call_id=call["id"] or "", name=call["name"], status="error")
 
 
-async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str, ToolMessage]:
+async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str, ToolMessage, dict | None]:
     attempts = TOOL_MAX_ATTEMPTS if safe else 1
     policy = policy_of(tool)
     timeout = (policy.timeout_s if policy else None) or TOOL_TIMEOUT_SECONDS
@@ -73,7 +74,7 @@ async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str,
             if isinstance(e, TimeoutError):
                 reason = f"timed out after {timeout:g} seconds"
             if kind == "permanent":
-                return ledger.FAILED_PERMANENT, error_message(call, reason)
+                return ledger.FAILED_PERMANENT, error_message(call, reason), None
             if attempt + 1 < attempts:
                 delay = BACKOFF_BASE * 2**attempt * (1 + random.random() / 2)
                 await runlog.record("retry", tool.name, attempt=attempt + 2, delay_s=round(delay, 3))
@@ -82,27 +83,29 @@ async def run_attempts(tool: BaseTool, call: ToolCall, safe: bool) -> tuple[str,
             # A write may have happened before the failure, so we can't call it failed.
             unknown = f"{reason}. The result is unknown: the action may or may not have been done."
             if not safe:
-                return ledger.OUTCOME_UNKNOWN, error_message(call, unknown)
-            return ledger.FAILED_TRANSIENT, error_message(call, unknown if tool.name in mcp_client.idempotent else reason)
+                return ledger.OUTCOME_UNKNOWN, error_message(call, unknown), None
+            return ledger.FAILED_TRANSIENT, error_message(call, unknown if tool.name in mcp_client.idempotent else reason), None
         if reply.status == "error":
             await runlog.record(
                 "tool", tool.name, status="error", duration_ms=millis(started), attempt=attempt + 1, safe=safe, classification="permanent"
             )
-            return ledger.FAILED_PERMANENT, error_message(call, text_of(reply.content))
-        await runlog.record("tool", tool.name, duration_ms=millis(started), attempt=attempt + 1, safe=safe)
-        return ledger.SUCCEEDED, reply
+            return ledger.FAILED_PERMANENT, error_message(call, text_of(reply.content)), None
+        # Recorded by the caller after the ledger row is final: a slow insert here would widen the window in which a crash leaves a done write "started".
+        return ledger.SUCCEEDED, reply, {"duration_ms": millis(started), "attempt": attempt + 1, "safe": safe}
     raise ValueError("TOOL_MAX_ATTEMPTS must be at least 1")
 
 
 async def execute_call(tool: BaseTool, call: ToolCall, key: str, safe: bool, fence: Fence | None = None) -> CallResult:
     if tool.name in mcp_client.idempotent:
         call = {**call, "args": {**call["args"], "idempotency_key": key}}
-    status, message = await run_attempts(tool, call, safe)
+    status, message, success_event = await run_attempts(tool, call, safe)
     policy = policy_of(tool)
     # Outside the try/except above: a ledger failure after a successful call must propagate, not become a tool error.
     if status == ledger.SUCCEEDED:
         message = message.model_copy(update={"content": shape_output(tool.name, message.content, policy)})
         await ledger.finish(key, status, result=message.content, fence=fence)
+        if success_event:
+            await runlog.record("tool", tool.name, **success_event)
     else:
         # Error text can carry server-supplied content (fetch puts a whole robots.txt in it), so it is shaped too.
         error = str(shape_output(tool.name, text_of(message.content).removeprefix("Tool failed: "), policy))

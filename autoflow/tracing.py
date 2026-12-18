@@ -33,6 +33,8 @@ class TraceHandler(AsyncCallbackHandler):
     async def on_chain_end(self, outputs, *, run_id: UUID, **kwargs: Any) -> None:
         if started := self.nodes.pop(run_id, None):
             name, at = started
+            # Recovered: a later run of this node (a tool loop) is not a retry.
+            self.errors.pop(name, None)
             await runlog.record("node", name, duration_ms=millis(at), workflow_id=self.workflow_id)
 
     async def on_chain_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
@@ -41,6 +43,7 @@ class TraceHandler(AsyncCallbackHandler):
             return
         name, at = started
         if isinstance(error, GraphInterrupt):
+            self.errors.pop(name, None)
             await runlog.record("node", name, duration_ms=millis(at), workflow_id=self.workflow_id, paused=True)
             return
         self.errors[name] = self.errors.get(name, 0) + 1

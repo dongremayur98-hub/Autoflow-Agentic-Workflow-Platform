@@ -447,3 +447,36 @@ async def test_exception_group_from_a_write_is_outcome_unknown(ledger_tools, mon
     _, (_, result) = await traced("gwrite", {"text": "x"}, "kg", False)
     assert result.status == ledger.OUTCOME_UNKNOWN
     assert classify(BaseExceptionGroup("g", [ConnectionError("closed")])) == "transient"
+
+
+async def test_secrets_in_a_tool_error_are_redacted_before_the_model_or_the_ledger_see_them(ledger_tools, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_toolerrorsecret000")
+
+    async def leaky(text: str) -> str:
+        raise RuntimeError(f"failed with key gsk_toolerrorsecret000 at postgresql://u:pw-leak-123@h/db")
+
+    tool = StructuredTool.from_function(coroutine=leaky, name="leaky", description="d")
+    monkeypatch.setattr(mcp_client, "tools", [*mcp_client.tools, tool])
+    _, (_, result) = await traced("leaky", {"text": "x"}, "kleak", True)
+    shown = str(result.message.content)
+    assert "gsk_toolerrorsecret000" not in shown and "pw-leak-123" not in shown
+    row = await row_for("kleak")
+    assert "gsk_toolerrorsecret000" not in (row.error or "") and "pw-leak-123" not in (row.error or "")
+
+
+async def test_a_successful_tool_event_is_written_after_the_ledger_row_is_final(ledger_tools, monkeypatch):
+    order = []
+    real_finish, real_record = ledger.finish, runlog.record
+
+    async def finish(*args, **kwargs):
+        order.append("finish")
+        return await real_finish(*args, **kwargs)
+
+    async def record(kind, name, **kwargs):
+        order.append(kind)
+        return await real_record(kind, name, **kwargs)
+
+    monkeypatch.setattr(ledger, "finish", finish)
+    monkeypatch.setattr(runlog, "record", record)
+    await traced("lookup", {"q": "a"}, "korder", True)
+    assert order == ["finish", "tool"]

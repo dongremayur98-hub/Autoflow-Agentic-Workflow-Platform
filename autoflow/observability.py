@@ -89,4 +89,11 @@ def configure_logging(level: str | None = None) -> None:
     handler.setFormatter(JsonFormatter())
     root = logging.getLogger()
     root.handlers[:] = [handler]
+    # Uvicorn installs its own handlers and does not propagate: its lines would skip the JSON format and redaction.
+    for name in ("uvicorn", "uvicorn.error"):
+        logger = logging.getLogger(name)
+        logger.handlers[:] = []
+        logger.propagate = True
+    # The access log prints the raw URL with its query string; autoflow.request replaces it.
+    logging.getLogger("uvicorn.access").disabled = True
     root.setLevel(level or os.environ.get("LOG_LEVEL", "INFO"))

@@ -114,3 +114,34 @@ async def test_error_event_holds_the_class_not_the_message(fake, fake_tools, app
     assert "secret-xyz" not in str([e.detail for e in events])
 
 
+
+
+async def test_a_node_that_recovered_once_does_not_report_a_retry_on_every_later_run():
+    class S(TypedDict):
+        n: int
+
+    calls = {"count": 0}
+
+    async def work(state: S) -> dict:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise ConnectionError("blip")
+        return {"n": state["n"] + 1}
+
+    def again(state: S) -> str:
+        return "work" if state["n"] < 3 else END
+
+    from langgraph.types import RetryPolicy
+
+    graph = (
+        StateGraph(S)
+        .add_node("work", work, retry_policy=RetryPolicy(max_attempts=3, initial_interval=0.01, retry_on=ConnectionError))
+        .add_edge(START, "work")
+        .add_conditional_edges("work", again, ["work", END])
+        .compile()
+    )
+    wid = f"w-{uuid4().hex[:8]}"
+    await graph.ainvoke({"n": 0}, {"callbacks": [TraceHandler(wid)]})
+    kinds = [(e.kind, e.status) for e in await runlog.events(wid)]
+    assert kinds.count(("retry", "ok")) == 1
+    assert kinds == [("node", "error"), ("retry", "ok")] + [("node", "ok")] * 3

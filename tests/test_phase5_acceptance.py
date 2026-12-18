@@ -48,7 +48,7 @@ async def test_secrets_never_reach_logs_errors_or_responses(client, anonymous, a
 
     monkeypatch.setattr(mcp_client, "tools", [*mcp_client.tools, StructuredTool.from_function(leak, metadata={"readOnlyHint": True})])
 
-    # 1. the model call fails with the key in its error text; the run stops
+    # 1. the model call fails with the key in its error text (transient, so it is retried)
     fake.failures = [RuntimeError(f"401 invalid api key {KEY}")]
     stopped = await create(client, "first")
     collect(await client.get(f"/workflows/{stopped['id']}"))
@@ -82,7 +82,8 @@ async def test_secrets_never_reach_logs_errors_or_responses(client, anonymous, a
     stop.set()
     await task
 
-    everything = "\n".join([*seen, caplog.text, await stored_text()])
+    # What the model is sent counts too: a real model may quote a tool error back into its answer.
+    everything = "\n".join([*seen, caplog.text, await stored_text(), str(fake.messages_seen)])
     assert "worker iteration failed" in caplog.text
     for secret in secrets:
         assert secret not in everything, secret

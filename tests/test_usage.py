@@ -61,3 +61,11 @@ def test_malformed_prices_name_the_variable(monkeypatch):
     monkeypatch.setenv("MODEL_PRICES", "{not json")
     with pytest.raises(ValueError, match="MODEL_PRICES"):
         usage.price("m", 1, 1)
+
+
+def test_a_failed_llm_call_does_not_make_the_cost_unknown(prices):
+    failed = RunEvent(kind="llm", name="priced", status="error", detail={"model": "priced", "error_class": "TimeoutError"})
+    summary = usage.summarize([llm_event("priced", 1_000_000, 0), failed])
+    assert summary["by_model"]["priced"]["cost_usd"] == pytest.approx(0.1)
+    assert summary["by_model"]["priced"]["calls"] == 1
+    assert summary["llm_errors"] == 1

@@ -145,3 +145,23 @@ def test_set_fields_updates_the_current_context_without_restoring():
 
     assert asyncio.run(inner()) == {"actor": "alice"}
     assert current() == {}
+
+
+def test_configure_logging_routes_uvicorn_through_the_json_handler_and_drops_its_access_log():
+    names = ("uvicorn", "uvicorn.error", "uvicorn.access")
+    saved = {n: (logging.getLogger(n).handlers[:], logging.getLogger(n).propagate, logging.getLogger(n).disabled) for n in names}
+    root_saved = logging.getLogger().handlers[:]
+    try:
+        for n in names:
+            logging.getLogger(n).addHandler(logging.StreamHandler())
+            logging.getLogger(n).propagate = False
+        configure_logging()
+        for n in ("uvicorn", "uvicorn.error"):
+            assert logging.getLogger(n).handlers == [] and logging.getLogger(n).propagate is True
+        assert logging.getLogger("uvicorn.access").disabled is True
+    finally:
+        logging.getLogger().handlers[:] = root_saved
+        for n, (handlers, propagate, disabled) in saved.items():
+            logging.getLogger(n).handlers[:] = handlers
+            logging.getLogger(n).propagate = propagate
+            logging.getLogger(n).disabled = disabled
