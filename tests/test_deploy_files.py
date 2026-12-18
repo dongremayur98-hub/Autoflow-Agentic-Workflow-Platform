@@ -22,3 +22,17 @@ def test_compose_runs_migrations_before_api_and_worker():
     assert re.search(r"RUN_EMBEDDED_WORKER:\s*[\"']0[\"']", text)
     assert not re.search(r"GROQ_API_KEY:\s*\S", text)
     assert "${POSTGRES_PASSWORD:?" in text
+
+
+def test_notes_server_never_syncs_the_venv_at_start():
+    # The MCP SDK passes servers only their listed env, so UV_NO_SYNC from the image never reaches this child.
+    import json
+
+    args = json.loads((ROOT / "mcp_servers.json").read_text())["notes"]["args"]
+    assert "--no-sync" in args
+
+
+def test_compose_does_not_require_a_dotenv_file_to_validate():
+    text = (ROOT / "docker-compose.yml").read_text()
+    assert "env_file: .env" not in text
+    assert text.count("required: false") >= 2

@@ -15,8 +15,7 @@ COPY pyproject.toml uv.lock alembic.ini main.py mcp_servers.json ./
 COPY autoflow ./autoflow
 COPY mcp_servers ./mcp_servers
 COPY migrations ./migrations
-# mcp_servers.json starts servers with `uv run`; without this a non-root uv would try to re-sync the venv.
-ENV PATH=/app/.venv/bin:$PATH UV_NO_SYNC=1 PYTHONUNBUFFERED=1
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
 USER app
 EXPOSE 8000
 CMD ["uvicorn", "autoflow.api:app", "--host", "0.0.0.0", "--port", "8000"]

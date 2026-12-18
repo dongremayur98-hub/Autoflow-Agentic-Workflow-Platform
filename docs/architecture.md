@@ -33,7 +33,7 @@ stateDiagram-v2
   running --> running: lease expired, another worker takes over
   running --> awaiting_approval: graph interrupts for a plan or tool batch
   running --> needs_reconciliation: a write's outcome is unknown
-  running --> stopped: error or worker shutdown, resumable
+  running --> stopped: error, or Ctrl-C in the CLI; resumable
   running --> completed: every step has a result
   running --> failed: step failed
   running --> rejected: plan rejected
@@ -93,7 +93,7 @@ flowchart TD
   B --> N{"next_action"}
   N -->|"reuse<br/>(succeeded, failed_permanent, skipped)"| R["return the stored result"]
   N -->|"run<br/>(new row, retry_approved, or a safe call)"| X["execute_call<br/>timeout, idempotency key"]
-  N -->|"reconcile<br/>(unsafe call left 'started')"| U["outcome_unknown"]
+  N -->|"reconcile<br/>(unsafe call not finished:<br/>started, failed_transient, outcome_unknown)"| U["outcome_unknown"]
   X --> O{"result"}
   O -->|"ok"| OK["succeeded"]
   O -->|"permanent error"| FP["failed_permanent"]
