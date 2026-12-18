@@ -7,7 +7,8 @@ from pathlib import Path
 
 os.environ.setdefault("LLM_MODEL", "groq:openai/gpt-oss-20b")
 os.environ.setdefault("GROQ_API_KEY", "test-key")
-os.environ["DATABASE_URL"] = "postgresql://localhost:5432/autoflow_test"
+# The override exists for CI, where the notes server subprocess gets only the URL (not PGUSER) and needs the user in it.
+os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL", "postgresql://localhost:5432/autoflow_test")
 
 import pytest  # noqa: E402
 from alembic import command  # noqa: E402

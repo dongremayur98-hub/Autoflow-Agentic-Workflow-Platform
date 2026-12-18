@@ -2,7 +2,7 @@
 
 Autoflow is production-minded, not a hosted product: this page says what to run, what to protect and what to back up. What is and is not verified is in [failure-scenarios.md](reference/failure-scenarios.md) and [known-limits.md](reference/known-limits.md).
 
-> The image and Compose file were written on a machine without Docker. Neither a green CI `image` job nor a manual `docker compose up` is recorded yet. Treat the first run as a test.
+> CI builds the image (non-root, no `.env` inside) and validates this Compose file. Nobody has yet run `docker compose up` and a workflow end to end on a Docker host, so treat the first run as a test.
 
 ## First start with Docker Compose
 
