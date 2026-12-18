@@ -27,3 +27,9 @@ These are the plan's deliberate deviations; see the roadmap's Phase 4 section.
 - **Existing rows were backfilled `stopped`** by migration `0006` (their real status needs the checkpoint, which SQL can't read); `POST .../resume` or `main.py open` re-derives it.
 - **Pagination is offset-based** (`limit`, `offset`); a row inserted between pages shifts the next page. `?wait=` polls the table every 0.2 s (no LISTEN/NOTIFY) and there is no cap on concurrent waiting requests.
 - **Heartbeat on a DB blip:** one failed heartbeat query cancels a healthy run (it is retried after the lease expires).
+
+## Known limits after phase 5 (observability and failure tests)
+- **No MCP reconnect:** an MCP stdio server that dies mid-run makes the call fail as `ClosedResourceError` (transient). A read ends `failed_transient` after its retries and the model sees the error; a write ends `outcome_unknown` and the workflow asks for reconciliation. The dead server stays dead until the process is restarted, and `/ready` cannot see it (it only checks that the tools were connected at startup).
+- **`run_events` is lossy by design:** a failed insert is logged (`run event dropped`) and the run goes on. It has no foreign key to `workflows`; `retention` deletes the rows of purged workflows, and rows for a thread that never had a `workflows` row are never deleted.
+- **Logs redact known secrets and patterns only:** environment values ending `_API_KEY`, `_TOKEN`, `_SECRET`, the `DATABASE_URL` password, bearer tokens, URL credentials and `key=value` pairs. Free text a tool or provider returns is not scrubbed. Ledger rows and LangGraph checkpoints still hold unredacted tool args and results (phase 3 carry-over).
+- **Killing connections inside a running query:** a connection killed while a statement is executing still fails that statement; pre-ping only protects the next checkout.
