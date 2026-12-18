@@ -180,6 +180,18 @@ Acceptance:
 - Altering the pending tool args in state after approval makes `tools_node` refuse to run (hash mismatch).
 
 ### Phase 4: Backend and database
+
+**Status: done** (2026-12-18). Plan: `docs/superpowers/plans/2026-12-18-upgrade-phase-4-backend-and-database.md`. Acceptance is proven by `tests/test_phase4_acceptance.py` (one test per line below; the killed-worker line is simulated in-process with a `BaseException` after the write ran and a real lease expiry, not with `kill -9` on a second OS process). Deviations from this section, decided in the plan:
+1. Status names stay as they are (`awaiting approval`, `needs reconciliation`, `stopped`, ...); new values `queued`, `running`, `cancelled`. `stopped` is this document's `interrupted`. The derived `workflow_status(snapshot)` is kept as the projection the worker stores in the column.
+2. The FK `tool_executions.workflow_id -> workflows.id` is not added: graph tests run threads with no `workflows` row, and the worker path always has one. The rest of the Phase 4 carry-over is done (timestamptz, CAS `restart`, `head_revision` off the event loop, the `graph` shadow); retention is not.
+3. `cancel` works only when the workflow is not `running` (409 otherwise); cancelling a live run needs a cooperative stop signal.
+4. A decision recorded but not enqueued (crash between the two) is finished by `POST .../resume`, as in phase 3; no automatic sweep.
+5. A worker shutdown never releases a lease early: SIGTERM lets runs in progress reach their next pause or end, and a worker stopped mid-run leaves its workflow to be picked up when the lease expires (one recovery path for crash and shutdown).
+6. Existing workflow rows were backfilled `stopped`; `POST .../resume` or `main.py open` re-derives their real status.
+7. Offset pagination (`limit`, `offset`), not keyset; `?wait=` polls the table every 0.2 s, no LISTEN/NOTIFY.
+8. The fence covers our tables only: LangGraph's own checkpoint writes by a zombie worker are not fenced; the ledger and the heartbeat cancel protect a zombie's tool calls.
+9. `resume_value` is cleared when a run is claimed, so a worker that dies right after claiming loses a reconcile answer and the human is asked again (approval decisions live in their row and are not lost).
+
 Steps: split `models.py`; remove `create_all`; remaining Alembic migrations; one transaction-scoped session helper (commit/rollback in one place); single connection strategy documented; `service.py`; leases + `worker.py` + recovery sweep; `Idempotency-Key`; API router split, error model (`{code, message, request_id}`, no raw exception text), pagination/status filter via stored status (kills the N+1); `build_graph(checkpointer)` factory instead of mutating a global.
 Acceptance:
 - `alembic upgrade head` on an empty DB and `downgrade` one step both work in CI; models and migrations have no drift (autogenerate yields empty diff).
@@ -238,7 +250,7 @@ Phase 2 is merged (206 tests, pyright clean). These findings were reviewed and d
 - A reply with both valid `tool_calls` and `invalid_tool_calls` leaves the invalid ones unanswered (rare on Groq).
 - Lone UTF-16 surrogates in tool data can jam the ledger like NUL did; a broader sanitiser would close it.
 
-**Phase 4 (backend and database)**
+**Phase 4 (backend and database)** (done, except the FK and retention: see the Phase 4 deviations above)
 - `ledger.restart`/`finish` are unconditional: two concurrent resumes can both run a `retry_approved` write. Make `restart` a compare-and-set and add leases. Reads can also repeat until leases exist.
 - Add the FK `tool_executions.workflow_id -> workflows.id`, retention, tz-aware timestamps.
 - `/answer` 409 text names only one allowed status; `head_revision()` does blocking file I/O inside async `check_schema`; `run_graph`'s `graph` parameter shadows the module-level `graph`.
