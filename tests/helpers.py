@@ -1,3 +1,4 @@
+from alembic.config import Config
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
@@ -33,3 +34,10 @@ async def answer_pending(
     await approvals.decide(pending["approval_id"], workflow_id, decision, pending["payload_hash"], actor, feedback)
     # The resume value only wakes the node: it reads the decision from the approvals row.
     return await graph.ainvoke(Command(resume="decided"), config, durability="sync")
+
+
+def alembic_config(ini) -> Config:
+    config = Config(ini)
+    # fileConfig would replace the root log handlers, which breaks caplog and our JSON logging.
+    config.attributes["configure_logger"] = False
+    return config

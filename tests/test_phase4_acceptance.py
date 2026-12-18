@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
-from alembic.config import Config
+from tests.helpers import alembic_config
 from alembic.migration import MigrationContext
 from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage
@@ -73,7 +73,7 @@ async def settle(client, workflow_id: str) -> dict:
 
 
 def test_alembic_upgrade_from_empty_and_downgrade_one_step_and_no_drift():
-    config = Config(ALEMBIC_INI)
+    config = alembic_config(ALEMBIC_INI)
     sync_engine = create_engine(DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1))
     try:
         command.downgrade(config, "base")

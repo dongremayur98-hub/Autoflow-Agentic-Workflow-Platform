@@ -11,7 +11,7 @@ os.environ["DATABASE_URL"] = "postgresql://localhost:5432/autoflow_test"
 
 import pytest  # noqa: E402
 from alembic import command  # noqa: E402
-from alembic.config import Config  # noqa: E402
+from tests.helpers import alembic_config  # noqa: E402
 from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_core.tools import StructuredTool  # noqa: E402
 from sqlalchemy import text  # noqa: E402
@@ -118,7 +118,7 @@ def with_workflow_row(function):
 
 @pytest.fixture(scope="session")
 async def database(anyio_backend):
-    await asyncio.to_thread(command.upgrade, Config(ROOT / "alembic.ini"), "head")
+    await asyncio.to_thread(command.upgrade, alembic_config(ROOT / "alembic.ini"), "head")
     from autoflow import approvals
 
     ledger_begin, approvals_request = ledger.begin, approvals.request

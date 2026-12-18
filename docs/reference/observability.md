@@ -1,0 +1,10 @@
+# Observability
+
+Reference for Autoflow, phase 5. Logging first; run events, usage and cost are added in later sections.
+
+## Logging
+- `autoflow/observability.py` is stdlib `logging` with a JSON formatter: one object per line on stderr with `ts`, `level`, `logger`, `message`, the bound context fields and `exc` (traceback) when present.
+- `configure_logging()` is called by the API lifespan and `autoflow.worker.main` only; importing the module installs nothing. `LOG_LEVEL` (default `INFO`) is read from the environment, not `autoflow.config`, because `config` builds the LLM at import.
+- Context: `with bind(workflow_id=..., run_attempt=...)` sets fields through `contextvars` (each asyncio task has its own copy). Allowed fields: `request_id`, `workflow_id`, `run_attempt`, `actor`; any other name raises `ValueError`.
+- Redaction (`redact`, applied to `message` and `exc`): values of environment variables ending `_API_KEY`, `_TOKEN` or `_SECRET` (8+ characters, read at call time), the password in `DATABASE_URL`, `Bearer <token>`, `user:password@` in URLs, and `api_key=`, `password:`, `token=`, `secret=` pairs. Only known secrets and these patterns are removed: free text a tool returned is not scrubbed.
+- Alembic: `migrations/env.py` skips `fileConfig` when the `Config` has `attributes["configure_logger"] = False` (tests do), because `fileConfig` replaces the root handlers.
