@@ -1,6 +1,8 @@
 import asyncio
 import json
+import re
 import sys
+from pathlib import Path
 from uuid import uuid4
 
 import psycopg
@@ -15,11 +17,12 @@ from autoflow.config import DATABASE_URL
 from autoflow.db import session
 from autoflow.graph import config_for, workflow_status
 from autoflow.mcp_client import close_tools, connect_tools
-from autoflow.models import ToolExecution
+from autoflow.models import Approval, ToolExecution
 from autoflow.observability import bind
 from autoflow.tools import find_tool
 from tests.conftest import empty_ledger
 from tests.helpers import answer_pending
+from tests.test_api import anonymous, bearer, client, empty_workflows, wid  # noqa: F401
 
 pytestmark = pytest.mark.anyio
 
@@ -149,3 +152,65 @@ async def test_restarting_the_tools_after_the_server_died_recovers_a_new_run(fak
     echo = find_tool("echo")
     assert echo is not None
     assert "hi" in str(await echo.ainvoke({"text": "hi"}))
+
+
+# --- unauthorized actions and the failure table ---
+
+TABLE = Path(__file__).resolve().parent.parent / "docs" / "reference" / "failure-scenarios.md"
+REQUIRED = [
+    "database connection killed",
+    "MCP server killed",
+    "worker restart",
+    "concurrent answers",
+    "stale approval",
+    "unauthorized action",
+    "invalid tool input",
+    "timeout after success",
+]
+
+
+async def test_unauthorized_actions_are_refused_and_audited(anonymous, client, wid, actor_keys):
+    before = await workflows.get(wid)
+    approvals_before = [(a.id, a.status) for a in await pending_approvals(wid)]
+    requester = bearer(actor_keys["requester"])
+
+    no_key = await anonymous.post("/workflows", json={"request": "x"})
+    wrong_role = await client.post(
+        f"/workflows/{wid}/approvals/anything", json={"decision": "approve", "payload_hash": "h", "feedback": ""}, headers=requester
+    )
+    not_theirs = await client.get(f"/workflows/{wid}", headers=requester)
+
+    assert (no_key.status_code, wrong_role.status_code, not_theirs.status_code) == (401, 403, 404)
+    assert len(await audit.events("auth_failed")) >= 1
+    [forbidden] = await audit.events("forbidden", workflow_id=wid)
+    assert forbidden.actor == "requester"
+    after = await workflows.get(wid)
+    assert before is not None and after is not None
+    assert (after.status, after.updated_at, after.run_attempt) == (before.status, before.updated_at, before.run_attempt)
+    assert [(a.id, a.status) for a in await pending_approvals(wid)] == approvals_before
+
+
+async def pending_approvals(workflow_id: str):
+    async with session() as s:
+        return list(await s.scalars(select(Approval).where(Approval.workflow_id == workflow_id)))
+
+
+def table_rows() -> list[tuple[str, str]]:
+    rows = []
+    for line in TABLE.read_text().splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 3 and cells[0] not in ("Scenario", "") and not set(cells[0]) <= {"-", " "}:
+            rows.append((cells[0], cells[2]))
+    return rows
+
+
+def test_every_test_named_in_the_failure_table_exists():
+    rows = table_rows()
+    for needed in REQUIRED:
+        assert any(needed.lower() in scenario.lower() for scenario, _ in rows), f"no row for: {needed}"
+    for scenario, tests in rows:
+        named = re.findall(r"`(tests/[\w]+\.py)::(\w+)`", tests)
+        assert named, f"{scenario}: no test named"
+        for file, name in named:
+            source = (TABLE.parent.parent.parent / file).read_text()
+            assert re.search(rf"^(async )?def {name}\(", source, re.M), f"{scenario}: {file}::{name} does not exist"
