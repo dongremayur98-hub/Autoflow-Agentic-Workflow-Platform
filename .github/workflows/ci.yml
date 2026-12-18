@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: autoflow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      # The test database URL has no user; libpq reads this one.
+      PGUSER: postgres
+      DATABASE_URL: postgresql://localhost:5432/autoflow_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run pyright
+      # No LLM_MODEL or GROQ_API_KEY here on purpose: migrations must not need a model.
+      - run: uv run alembic upgrade head
+      - run: uv run alembic check
+      - run: uv run pytest --cov=autoflow --cov-report=term
+        env:
+          LLM_MODEL: groq:openai/gpt-oss-20b
+          GROQ_API_KEY: test-key
+
+  image:
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ci
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q
+      - run: docker build -t autoflow:ci .
+      - name: Runs as a non-root user
+        run: test "$(docker run --rm --entrypoint id autoflow:ci -u)" != "0"
+      - name: No .env in the image
+        run: docker run --rm --entrypoint sh autoflow:ci -c 'test ! -e /app/.env'
