@@ -6,6 +6,7 @@ from langgraph.types import Command
 
 from autoflow import approvals, audit, config, workflows
 from autoflow.graph import config_for, run_graph, workflow_status
+from autoflow.models import Workflow
 from autoflow.nodes import reconcile_answer
 from autoflow.state import WorkflowState
 from autoflow.workflows import Claim, Fence, LeaseLost
@@ -106,7 +107,7 @@ async def run_now(
     return await run_claimed(graph, claim)
 
 
-async def stored(workflow_id: str):
+async def stored(workflow_id: str) -> Workflow:
     row = await workflows.get(workflow_id)
     if row is None:
         raise ServiceError("not_found", "workflow_not_found", "Workflow not found")
@@ -171,9 +172,9 @@ async def answer_reconcile(graph: CompiledStateGraph, workflow_id: str, answer: 
     _, current = await pending_interrupt(graph, workflow_id)
     if interrupt_id != current:
         raise ServiceError("conflict", "stale_interrupt_id", "That approval is out of date; reload the workflow")
-    if not await workflows.enqueue(workflow_id, (workflows.RECONCILE,), answer):
-        now = await stored(workflow_id)
-        raise ServiceError("conflict", "not_awaiting_reconciliation", f"Workflow is {now.status}, not needs reconciliation")
+    # The attempt read with the status: a run in between could pause again on a new prompt this answer never saw.
+    if not await workflows.enqueue(workflow_id, (workflows.RECONCILE,), answer, expected_attempt=row.run_attempt):
+        raise ServiceError("conflict", "stale_interrupt_id", "That approval is out of date; reload the workflow")
     parsed = reconcile_answer(answer)
     # Only the decision word: the rest of a `done` answer is free text and may hold anything.
     await audit.record("reconcile_decided", workflow_id=workflow_id, actor=actor_name, decision=parsed[0] if parsed else "invalid")

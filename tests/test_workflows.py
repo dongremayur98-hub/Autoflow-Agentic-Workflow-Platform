@@ -74,6 +74,18 @@ async def test_enqueue_stores_resume_value_without_nul():
     assert row.updated_at > before
 
 
+async def test_enqueue_with_expected_attempt_refuses_a_row_that_ran_since():
+    await workflows.create("w1", "x")
+    await set_status("w1", workflows.RECONCILE)
+    attempt = (await fetch("w1")).run_attempt
+    assert not await workflows.enqueue("w1", (workflows.RECONCILE,), "skip", expected_attempt=attempt + 1)
+    row = await fetch("w1")
+    assert (row.status, row.resume_value) == (workflows.RECONCILE, None)
+    assert await workflows.enqueue("w1", (workflows.RECONCILE,), "skip", expected_attempt=attempt)
+    row = await fetch("w1")
+    assert (row.status, row.resume_value) == (workflows.QUEUED, "skip")
+
+
 async def test_concurrent_enqueue_has_one_winner():
     await workflows.create("w1", "x")
     await set_status("w1", workflows.AWAITING)

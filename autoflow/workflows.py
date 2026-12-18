@@ -61,21 +61,24 @@ async def list_workflows(
         return list(await s.scalars(query))
 
 
-async def transition(workflow_id: str, allowed_from: tuple[str, ...], **values) -> bool:
+async def transition(
+    workflow_id: str, allowed_from: tuple[str, ...], expected_attempt: int | None = None, **values
+) -> bool:
     # Compare-and-set: the WHERE clause is the check, so only one concurrent caller sees a row come back.
-    stmt = (
-        update(Workflow)
-        .where(Workflow.id == workflow_id, Workflow.status.in_(allowed_from))
-        .values(updated_at=func.now(), **values)
-        .returning(Workflow.id)
-    )
+    conditions = [Workflow.id == workflow_id, Workflow.status.in_(allowed_from)]
+    if expected_attempt is not None:
+        # Every claim bumps run_attempt, so this also refuses a row that ran and came back to the same status.
+        conditions.append(Workflow.run_attempt == expected_attempt)
+    stmt = update(Workflow).where(*conditions).values(updated_at=func.now(), **values).returning(Workflow.id)
     async with session() as s:
         return (await s.execute(stmt)).first() is not None
 
 
-async def enqueue(workflow_id: str, allowed_from: tuple[str, ...], resume_value: str | None = None) -> bool:
+async def enqueue(
+    workflow_id: str, allowed_from: tuple[str, ...], resume_value: str | None = None, expected_attempt: int | None = None
+) -> bool:
     value = strip_nul(resume_value) if resume_value is not None else None
-    return await transition(workflow_id, allowed_from, status=QUEUED, resume_value=value)
+    return await transition(workflow_id, allowed_from, expected_attempt, status=QUEUED, resume_value=value)
 
 
 async def cancel(workflow_id: str) -> bool:

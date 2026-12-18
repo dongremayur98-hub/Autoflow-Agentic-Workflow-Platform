@@ -5,7 +5,7 @@ from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage
 from sqlalchemy import text
 
-from autoflow import approvals, audit, workflows
+from autoflow import approvals, audit, execution, service, workflows
 from autoflow.api import app
 from autoflow.api.deps import get_graph
 from autoflow.db import engine
@@ -407,7 +407,8 @@ async def test_old_answer_endpoint_is_gone(client, wid):
 async def test_approve_enqueues_and_a_worker_finishes_the_step(client, wid, fake):
     r = await decide(client, wid, "approve")
     assert r.status_code == 202
-    assert r.json()["status"] in ("queued", "running") and r.json()["pending"]["kind"] == "plan"
+    # The worker may finish between the row read and the checkpoint read, so pending can already be gone.
+    assert r.json()["pending"] is None or r.json()["pending"]["kind"] == "plan"
     body = await settle(client, wid)
     assert body["status"] == "completed"
     assert body["results"] == ["result 1", "result 2"] and body["pending"] is None
@@ -544,6 +545,9 @@ async def test_two_approvers_at_once_one_wins_one_409(client, actor_keys, wid, f
         decide(client, wid, pending=pending, headers=bearer(actor_keys["admin"])),
     )
     assert sorted([first.status_code, second.status_code]) == [202, 409]
+    loser = first if first.status_code == 409 else second
+    assert error_of(loser)[0] in ("approval_not_pending", "not_awaiting_approval")
+    assert len(await audit.events("approval_refused", workflow_id=wid)) == 1
     assert (await settle(client, wid))["status"] == "completed"
     assert len(fake.step_prompts) == 2
     assert len(await audit.events("approval_decided", workflow_id=wid)) == 1
@@ -853,17 +857,61 @@ async def test_reconcile_enqueues_with_the_answer_and_audits_only_the_word(
     queued = []
     real_enqueue = workflows.enqueue
 
-    async def spy(workflow_id, allowed_from, resume_value=None):
-        queued.append((workflow_id, allowed_from, resume_value))
-        return await real_enqueue(workflow_id, allowed_from, resume_value)
+    async def spy(workflow_id, allowed_from, resume_value=None, expected_attempt=None):
+        queued.append((workflow_id, allowed_from, resume_value, expected_attempt))
+        return await real_enqueue(workflow_id, allowed_from, resume_value, expected_attempt)
 
     monkeypatch.setattr(workflows, "enqueue", spy)
     answer = "done saved with the secret code 1234"
+    row = await workflows.get(body["id"])
+    assert row is not None
     r = await reconcile(client, body["id"], answer, body["interrupt_id"])
     assert (await accepted(r, client, body["id"]))["status"] == "completed"
-    assert queued == [(body["id"], ("needs reconciliation",), answer)]
+    assert queued == [(body["id"], ("needs reconciliation",), answer, row.run_attempt)]
     [event] = await audit.events("reconcile_decided", workflow_id=body["id"])
     assert event.actor == "admin" and event.detail == {"decision": "done"}
+
+
+async def test_reconcile_answer_for_a_prompt_that_was_replaced_meanwhile_is_409(
+    client, app_graph, fake, ledger_tools, worker, monkeypatch
+):
+    # Every slow_save times out, so each run of it pauses on a new reconcile prompt.
+    monkeypatch.setattr(execution, "TOOL_TIMEOUT_SECONDS", 0.05)
+    fake.steps = ["save it"]
+    call = {"name": "slow_save", "args": {"text": "x"}, "id": "1", "type": "tool_call"}
+    fake.replies = [AIMessage("", tool_calls=[call]), AIMessage("done")]
+    wid = (await create(client))["id"]
+    await decided(client, wid)
+    first = await decided(client, wid)
+    assert first["status"] == "needs reconciliation" and first["pending"]["kind"] == "reconcile"
+    real_pending = service.pending_interrupt
+    replaced = []
+
+    async def pending_then_another_answer_runs(graph, workflow_id):
+        seen = await real_pending(graph, workflow_id)
+        if not replaced:
+            # Between this request's checks and its enqueue: another answer is queued and run to a new prompt.
+            before = await workflows.get(workflow_id)
+            assert before is not None
+            assert await workflows.enqueue(workflow_id, (workflows.RECONCILE,), "retry")
+            for _ in range(200):
+                now = await workflows.get(workflow_id)
+                if now and now.status == workflows.RECONCILE and now.run_attempt > before.run_attempt:
+                    break
+                await asyncio.sleep(0.05)
+            replaced.append(await real_pending(graph, workflow_id))
+        return seen
+
+    monkeypatch.setattr(service, "pending_interrupt", pending_then_another_answer_runs)
+    r = await reconcile(client, wid, "retry", first["interrupt_id"])
+    assert r.status_code == 409
+    assert error_of(r) == ("stale_interrupt_id", "That approval is out of date; reload the workflow")
+    [(_, new_interrupt)] = replaced
+    assert new_interrupt != first["interrupt_id"]
+    body = await settle(client, wid)
+    assert (body["status"], body["interrupt_id"]) == ("needs reconciliation", new_interrupt)
+    assert ledger_tools.invocations["slow_save"] == 2
+    assert await audit.events("reconcile_decided", workflow_id=wid) == []
 
 
 async def test_blank_reconcile_answer_is_422(client, wid):
