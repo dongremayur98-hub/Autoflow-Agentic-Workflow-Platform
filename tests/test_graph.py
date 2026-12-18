@@ -151,6 +151,12 @@ def groq_body(code: str) -> dict:
     return {"error": {"message": "Failed to call a function.", "type": "invalid_request_error", "code": code}}
 
 
+def test_lease_lost_is_never_retried():
+    from autoflow.workflows import LeaseLost
+
+    assert is_transient(LeaseLost("gone")) is False
+
+
 @pytest.mark.parametrize("code", ["tool_use_failed", "json_validate_failed"])
 @pytest.mark.parametrize("body_of", [groq_body, lambda code: {"code": code}], ids=["nested", "flat"])
 def test_model_output_failures_are_transient_not_permanent(code, body_of):

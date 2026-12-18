@@ -13,7 +13,7 @@ from autoflow.execution import execute_call, stored_message
 from autoflow.policy import check_call
 from autoflow.prompts import EXECUTOR_PROMPT, FINISH_PROMPT, MALFORMED_PROMPT, PLANNER_PROMPT, REVISION_PROMPT
 from autoflow.state import Plan, WorkflowState
-from autoflow.workflows import Fence
+from autoflow.workflows import Fence, LeaseLost
 from autoflow.tools import find_tool, is_egress, is_read_only, is_safe_to_repeat, is_untrusted
 
 MAX_TOOL_ROUNDS = 6
@@ -93,6 +93,9 @@ def is_model_output_error(exc: Exception) -> bool:
 
 
 def is_transient(exc: Exception) -> bool:
+    # A lost lease never comes back by retrying; the run must stop at once.
+    if isinstance(exc, LeaseLost):
+        return False
     # LangGraph's default would also retry 400/401, which can never succeed. status_code keeps this provider-agnostic.
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):

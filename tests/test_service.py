@@ -23,9 +23,9 @@ async def clean(database):
         await conn.execute(text("DELETE FROM checkpoints"))
 
 
-async def queued(workflow_id="w1", request="do it"):
+async def queued(workflow_id="w1", request="do it", ttl: float = 30):
     await workflows.create(workflow_id, request)
-    claim = await workflows.claim(workflow_id, "worker-1", 30, (workflows.QUEUED,))
+    claim = await workflows.claim(workflow_id, "worker-1", ttl, (workflows.QUEUED,))
     assert claim is not None
     return claim
 
@@ -88,27 +88,37 @@ async def test_failed_run_stores_stopped_and_the_class_name_only(fake, app_graph
 
 async def test_lost_lease_cancels_the_run_and_writes_nothing(fake, app_graph, monkeypatch):
     monkeypatch.setattr(autoflow.config, "LEASE_TTL_SECONDS", 0.3)
-    started = []
-    slow_planner(fake, 2, started)
-    claim = await queued()
+    started, finished = [], []
+
+    class Planner:
+        async def ainvoke(self, prompt):
+            started.append(1)
+            if len(started) == 1:
+                await asyncio.sleep(1.5)
+                finished.append("first")
+            return Plan(steps=fake.steps)
+
+    fake.with_structured_output = lambda schema, **kw: Planner()
+    claim = await queued(ttl=0.3)
     task = asyncio.create_task(service.run_claimed(app_graph, claim))
     await asyncio.sleep(0.15)
     async with engine.begin() as conn:
         await conn.execute(text("UPDATE workflows SET lease_expires_at = now() - interval '1 second' WHERE id = 'w1'"))
     taken = await workflows.claim_next("worker-2", 30)
     assert taken is not None and taken.fence == Fence("w1", "worker-2", 2)
-    assert await asyncio.wait_for(task, 1.5) is None
+    assert await asyncio.wait_for(task, 1.0) is None
+    assert (await row()).lease_owner == "worker-2"
+    assert await service.run_claimed(app_graph, taken) == workflows.AWAITING
+    await asyncio.sleep(1.6)
+    assert finished == [] and len(started) == 2
     found = await row()
-    assert found.status == workflows.RUNNING and found.lease_owner == "worker-2"
-    await asyncio.sleep(0.2)
-    assert started == [1]
-    assert (await row()).status == workflows.RUNNING
+    assert found.status == workflows.AWAITING and found.run_attempt == 2
 
 
 async def test_heartbeat_keeps_a_long_run_alive(fake, app_graph, monkeypatch):
     monkeypatch.setattr(autoflow.config, "LEASE_TTL_SECONDS", 0.6)
     slow_planner(fake, 1.5, [])
-    claim = await queued()
+    claim = await queued(ttl=0.6)
     task = asyncio.create_task(service.run_claimed(app_graph, claim))
     for _ in range(10):
         await asyncio.sleep(0.15)
