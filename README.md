@@ -228,7 +228,7 @@ uv run ruff check .                            # lint
 uv run pyright                                 # types
 ```
 
-The suite has 598 tests and measures 96% line coverage of `autoflow/`. It never calls a real model: a scripted fake model drives the graph. Tests always use `autoflow_test` and never touch the app database. The CI workflow (`.github/workflows/ci.yml`) is meant to run lint, pyright, the migrations plus a drift check and the suite against a PostgreSQL service, and to build the Docker image; its first run on GitHub is not yet confirmed green. Fixtures and conventions: [docs/reference/testing.md](docs/reference/testing.md).
+The suite has 598 tests and measures 96% line coverage of `autoflow/`. It never calls a real model: a scripted fake model drives the graph. Tests always use `autoflow_test` and never touch the app database. CI (`.github/workflows/ci.yml`) runs lint, pyright, the migrations plus a drift check and the suite against a PostgreSQL service, and builds the Docker image, on every push. Fixtures and conventions: [docs/reference/testing.md](docs/reference/testing.md).
 
 ## Project layout
 
@@ -258,4 +258,4 @@ The full list is in [docs/reference/known-limits.md](docs/reference/known-limits
 - **No API key revoke or rotate command** yet, and no rate limiting.
 - **Logs redact known secrets only.** Ledger rows and checkpoints still hold unredacted tool arguments and results.
 - **No TLS, metrics endpoint or registry publishing.** Put the API behind your own proxy.
-- **The Docker image and Compose file are untested.** They were written without Docker available; neither a green CI build nor a manual `docker compose up` is recorded yet.
+- **The Compose stack has not been run.** CI builds the image and checks that it is non-root and holds no `.env`, and validates the Compose file, but nobody has run `docker compose up` and a workflow end to end.
