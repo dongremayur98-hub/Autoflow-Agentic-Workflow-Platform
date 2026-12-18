@@ -17,7 +17,8 @@ Status at the end of phase 3: branch `phase-3-security` (HEAD `3a481a3`), 397 te
 
 ## Known limits after phase 4 (backend and database)
 These are the plan's deliberate deviations; see the roadmap's Phase 4 section.
-- **No FK `tool_executions.workflow_id -> workflows.id`:** graph tests run threads with no `workflows` row. No retention for any table yet.
+- **Retention is manual and partial:** `python -m autoflow.retention <days>` deletes finished workflows and what hangs off them; nothing runs it on a schedule, and `audit_events` (append-only) is never pruned.
+- **FKs make `workflows` the parent:** `tool_executions` and `approvals` reference it with `ON DELETE CASCADE` (migration 0007, which fails if orphan rows exist: delete them first). Tests that use bare thread ids get a `workflows` row from the `database` fixture's wrappers around `ledger.begin` and `approvals.request`.
 - **The checkpoint fence is not atomic:** `FencedSaver` checks the fence in its own transaction just before the checkpoint write, so a zombie that loses its lease inside that window of milliseconds can still append one checkpoint. The ledger keeps it from repeating a tool call, and the next owner's run is the one whose status is stored.
 - **Shutdown waits for lease expiry:** no worker releases a lease early. A worker stopped mid-run leaves its workflow `running` for up to `LEASE_TTL_SECONDS` (60) before another worker takes it over.
 - **Cancel:** only when not `running` (409 otherwise); there is no cooperative stop for a live run. A pending approval of a cancelled workflow stays `pending` (it can no longer be decided).

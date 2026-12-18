@@ -18,7 +18,7 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture(autouse=True)
 async def empty_workflows(database):
     async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE workflows, audit_events"))
+        await conn.execute(text("TRUNCATE workflows, audit_events CASCADE"))
 
 
 def bearer(key: str) -> dict:
@@ -266,6 +266,8 @@ async def test_422_does_not_echo_the_submitted_value(client, fake):
 
 async def test_workflow_without_a_row_is_404(client, actor_keys, app_graph, fake):
     await run_graph(app_graph, WorkflowState(request="graph only"), config_for("graph-only"))
+    async with engine.begin() as conn:
+        await conn.execute(text("DELETE FROM workflows WHERE id = 'graph-only'"))
     for headers in [None, bearer(actor_keys["approver"]), bearer(actor_keys["requester"])]:
         r = await client.get("/workflows/graph-only", headers=headers)
         assert r.status_code == 404 and error_of(r) == ("not_found", "Workflow not found")

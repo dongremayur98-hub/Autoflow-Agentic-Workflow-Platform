@@ -67,7 +67,7 @@ class ToolExecution(Base):
     __tablename__ = "tool_executions"
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
-    workflow_id: Mapped[str] = mapped_column(Text, index=True)
+    workflow_id: Mapped[str] = mapped_column(Text, ForeignKey("workflows.id", ondelete="CASCADE"), index=True)
     idempotency_key: Mapped[str] = mapped_column(Text, unique=True)
     step_index: Mapped[int] = mapped_column(Integer)
     tool_name: Mapped[str] = mapped_column(Text)
@@ -97,7 +97,7 @@ class Approval(Base):
     __tablename__ = "approvals"
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
-    workflow_id: Mapped[str] = mapped_column(Text, index=True)
+    workflow_id: Mapped[str] = mapped_column(Text, ForeignKey("workflows.id", ondelete="CASCADE"), index=True)
     kind: Mapped[str] = mapped_column(Text)
     payload: Mapped[dict] = mapped_column(JSONB)
     payload_hash: Mapped[str] = mapped_column(Text)

@@ -183,7 +183,7 @@ Acceptance:
 
 **Status: done** (2026-12-18). Plan: `docs/superpowers/plans/2026-12-18-upgrade-phase-4-backend-and-database.md`. Acceptance is proven by `tests/test_phase4_acceptance.py` (one test per line below; the killed-worker line is simulated in-process with a `BaseException` after the write ran and a real lease expiry, not with `kill -9` on a second OS process). Deviations from this section, decided in the plan:
 1. Status names stay as they are (`awaiting approval`, `needs reconciliation`, `stopped`, ...); new values `queued`, `running`, `cancelled`. `stopped` is this document's `interrupted`. The derived `workflow_status(snapshot)` is kept as the projection the worker stores in the column.
-2. The FK `tool_executions.workflow_id -> workflows.id` is not added: graph tests run threads with no `workflows` row, and the worker path always has one. The rest of the Phase 4 carry-over is done (timestamptz, CAS `restart`, `head_revision` off the event loop, the `graph` shadow); retention is not.
+2. *(Closed after the phase: migration 0007 adds the FKs `tool_executions.workflow_id` and `approvals.workflow_id` -> `workflows.id` with `ON DELETE CASCADE`, and `autoflow/retention.py` deletes finished workflows; retention is run by hand, not scheduled.)* The rest of the Phase 4 carry-over is done (timestamptz, CAS `restart`, `head_revision` off the event loop, the `graph` shadow).
 3. `cancel` works only when the workflow is not `running` (409 otherwise); cancelling a live run needs a cooperative stop signal.
 4. A decision recorded but not enqueued (crash between the two) is finished by `POST .../resume`, as in phase 3; no automatic sweep.
 5. A worker shutdown never releases a lease early: SIGTERM lets runs in progress reach their next pause or end, and a worker stopped mid-run leaves its workflow to be picked up when the lease expires (one recovery path for crash and shutdown).
@@ -250,7 +250,7 @@ Phase 2 is merged (206 tests, pyright clean). These findings were reviewed and d
 - A reply with both valid `tool_calls` and `invalid_tool_calls` leaves the invalid ones unanswered (rare on Groq).
 - Lone UTF-16 surrogates in tool data can jam the ledger like NUL did; a broader sanitiser would close it.
 
-**Phase 4 (backend and database)** (done, except the FK and retention: see the Phase 4 deviations above)
+**Phase 4 (backend and database)** (done, including the FK and retention, closed after the phase)
 - `ledger.restart`/`finish` are unconditional: two concurrent resumes can both run a `retry_approved` write. Make `restart` a compare-and-set and add leases. Reads can also repeat until leases exist.
 - Add the FK `tool_executions.workflow_id -> workflows.id`, retention, tz-aware timestamps.
 - `/answer` 409 text names only one allowed status; `head_revision()` does blocking file I/O inside async `check_schema`; `run_graph`'s `graph` parameter shadows the module-level `graph`.

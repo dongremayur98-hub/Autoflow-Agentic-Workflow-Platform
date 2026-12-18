@@ -1,4 +1,6 @@
 import asyncio
+import functools
+import inspect
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -99,10 +101,30 @@ def anyio_backend():
 
 
 # A psycopg pool can't be reopened once closed, so this is the only place that closes it.
+def with_workflow_row(function):
+    # Tests drive graphs under bare thread ids; the foreign key needs a workflows row before the first ledger or approval row.
+    @functools.wraps(function)
+    async def wrapper(*args, **kwargs):
+        workflow_id = inspect.signature(function).bind(*args, **kwargs).arguments["workflow_id"]
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("INSERT INTO workflows (id, request, status) VALUES (:id, 'test', 'stopped') ON CONFLICT DO NOTHING"),
+                {"id": workflow_id},
+            )
+        return await function(*args, **kwargs)
+
+    return wrapper
+
+
 @pytest.fixture(scope="session")
 async def database(anyio_backend):
     await asyncio.to_thread(command.upgrade, Config(ROOT / "alembic.ini"), "head")
+    from autoflow import approvals
+
+    ledger_begin, approvals_request = ledger.begin, approvals.request
+    ledger.begin, approvals.request = with_workflow_row(ledger_begin), with_workflow_row(approvals_request)
     yield await init_db()
+    ledger.begin, approvals.request = ledger_begin, approvals_request
     await close_db()
 
 

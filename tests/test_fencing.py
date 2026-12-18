@@ -118,17 +118,13 @@ async def test_restart_changes_only_the_expected_status():
 
 
 async def test_restart_with_a_stale_fence_raises():
+    await workflows.create("w1", "req")
     await ledger.begin("k1", "w1", 0, "save", {}, True)
     await ledger.finish("k1", ledger.FAILED_TRANSIENT)
-    old, _ = await fences_for_existing_after_create()
+    old, _ = await fences_for_existing()
     with pytest.raises(LeaseLost):
         await ledger.restart("k1", ledger.FAILED_TRANSIENT, fence=old)
     assert (await row("k1")).status == ledger.FAILED_TRANSIENT
-
-
-async def fences_for_existing_after_create():
-    await workflows.create("w1", "req")
-    return await fences_for_existing()
 
 
 async def test_tools_node_with_a_stale_fence_stops_before_running_the_tool(ledger_tools):

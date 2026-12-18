@@ -23,7 +23,7 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture(autouse=True)
 async def empty_workflows(database):
     async with engine.begin() as conn:
-        await conn.execute(text("TRUNCATE workflows"))
+        await conn.execute(text("TRUNCATE workflows CASCADE"))
 
 
 async def test_tests_use_test_database():

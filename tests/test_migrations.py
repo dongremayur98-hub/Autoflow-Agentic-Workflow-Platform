@@ -130,10 +130,11 @@ def test_existing_audit_and_approval_rows_survive_the_conversion(sync_engine):
         command.downgrade(config, "0005")
         with sync_engine.begin() as conn:
             conn.execute(text("INSERT INTO audit_events (kind) VALUES ('mig_test')"))
+            conn.execute(text("INSERT INTO workflows (id, request) VALUES ('mig-w', 'x')"))
             conn.execute(
                 text(
                     "INSERT INTO approvals (id, workflow_id, kind, payload, payload_hash, status, expires_at) "
-                    "VALUES ('mig-a', 'w', 'plan', '{}', 'h', 'pending', now())"
+                    "VALUES ('mig-a', 'mig-w', 'plan', '{}', 'h', 'pending', now())"
                 )
             )
         command.upgrade(config, "head")
@@ -147,6 +148,7 @@ def test_existing_audit_and_approval_rows_survive_the_conversion(sync_engine):
         with sync_engine.begin() as conn:
             conn.execute(text("TRUNCATE audit_events"))
             conn.execute(text("DELETE FROM approvals WHERE id = 'mig-a'"))
+            conn.execute(text("DELETE FROM workflows WHERE id = 'mig-w'"))
 
 
 def test_upgrade_from_an_empty_schema(sync_engine):
@@ -184,7 +186,7 @@ def test_timestamp_values_keep_their_wall_clock_through_the_conversion(sync_engi
             conn.execute(
                 text(
                     "INSERT INTO approvals (id, workflow_id, kind, payload, payload_hash, status, expires_at) "
-                    f"VALUES ('mig-ts', 'w', 'plan', '{{}}', 'h', 'pending', '{wall}')"
+                    f"VALUES ('mig-ts', 'mig-ts', 'plan', '{{}}', 'h', 'pending', '{wall}')"
                 )
             )
         command.upgrade(config, "head")
